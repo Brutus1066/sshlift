@@ -1,9 +1,9 @@
 [package]
 name = "sshlift"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Shows whether SSH servers use post-quantum key exchange."
+description = "Shows whether SSH servers use post-quantum key exchange, and turns it on with an automatic undo."
 repository = "https://github.com/Brutus1066/sshlift"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -12,6 +12,10 @@ publish = false
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
+
+[features]
+# Breaks `fix` on purpose, for tests/lab only.
+faults = []
 
 [profile.release]
 lto = true

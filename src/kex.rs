@@ -57,11 +57,11 @@ pub fn advice(banner: &str) -> &'static str {
     match openssh_version(banner) {
         Some(version) if version >= (9, 0) => {
             "This version offers it by default, so a setting on the server has probably turned it \
-             off. Look at: sudo sshd -T | grep kexalgorithms"
+             off. To see what would turn it on, run there: sudo sshlift fix --dry-run"
         }
         Some(version) if version >= (8, 5) => {
-            "This version can do it. Look at what the server's KexAlgorithms setting leaves out: \
-             sntrup761x25519-sha512@openssh.com"
+            "This version can usually do it, but it is off. To see what would turn it on, run there: \
+             sudo sshlift fix --dry-run"
         }
         Some(_) => "This OpenSSH is too old. Upgrade the server's operating system.",
         None => {

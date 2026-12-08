@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Breaks `sshlift fix` in every way we could think of, on the lab machines.
+
+Usage, next to lab.sh after `lab.sh up`: fix_test.py SSHLIFT [PORT...]
+SSHLIFT is a Linux build with `--features faults`. Never use a real server.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROGRAM = os.path.abspath(sys.argv[1])
+PORTS = [int(p) for p in sys.argv[2:]] or [2202, 2203, 2204, 2205]
+CLASSICAL = ["curve25519-sha256", "ecdh-sha2-nistp256"]
+OPTIONS = [
+    "-i", f"{HERE}/id_lab", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+    "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5",
+]
+HOME = "/var/lib/sshlift"
+DROP_IN = "/etc/ssh/sshd_config.d/00-sshlift.conf"
+# Debian switches some of its own timers off after their first run.
+FINGERPRINT = (
+    "sudo sh -c 'find /etc/ssh /etc/systemd/system \\( -type f -o -type l \\) | grep -v timers.target.wants | sort |"
+    " xargs ls -ln --time-style=+; cat /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*' | sha256sum"
+)
+printing = threading.Lock()
+failures = []
+
+
+class Machine:
+    def __init__(self, port):
+        self.port = port
+
+    def command(self, *extra):
+        return ["ssh", *OPTIONS, *extra, "-p", str(self.port), "lab@127.0.0.1"]
+
+    def run(self, command, *extra, say=None, limit=90):
+        try:
+            done = subprocess.run(self.command(*extra) + [command], input=say or "", text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=limit)
+            return done.returncode, done.stdout.replace("\r", "")
+        except subprocess.TimeoutExpired:
+            return -1, "timeout"
+
+    def ok(self, command):
+        code, out = self.run(command)
+        if code:
+            raise RuntimeError(f"{command}: {code} {out}")
+        return out.strip()
+
+    def offer(self):
+        done = subprocess.run([PROGRAM, "check", f"127.0.0.1:{self.port}", "--json", "--timeout", "3"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        return json.loads(done.stdout)["servers"][0]["all_offered"]
+
+    def is_lifted(self):
+        offer = self.offer()
+        return len(offer) > 2 and offer[-2:] == CLASSICAL
+
+    def check(self, what, good, detail=""):
+        with printing:
+            print(f"{self.port} {'ok  ' if good else 'FAIL'} {what}" + ("" if good else f"\n{detail}"),
+                  flush=True)
+        if not good:
+            failures.append((self.port, what))
+
+    def wait(self, test, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if test():
+                return True
+            time.sleep(1)
+        return False
+
+    def fault(self, text):
+        self.ok(f"echo {text} | sudo tee /run/sshlift-fault" if text else "sudo rm -f /run/sshlift-fault")
+
+    def fix(self, limit=90):
+        return self.run("sudo /usr/local/bin/sshlift fix --minutes 1", "-tt", say="yes\n", limit=limit)
+
+    def lift(self):
+        """A fix that has to work, or the rest of the scenario proves nothing."""
+        code, out = self.fix()
+        if code or not self.is_lifted():
+            raise RuntimeError(f"fix: {code} {out}")
+
+    def broken_fix(self, fault, limit=90):
+        """A fix that has to be cut short with the undo armed."""
+        self.fault(fault)
+        code, out = self.fix(limit)
+        armed = self.run("systemctl is-active sshlift-undo.timer")[1].strip()
+        there = self.run(f"test -e {DROP_IN}")[0] == 0
+        if code == 0 or armed != "active" or there != (not fault.endswith("armed")):
+            raise RuntimeError(f"{fault} did not happen: {code} {armed} {there} {out}")
+
+    def is_clean(self):
+        code, out = self.run(FINGERPRINT)
+        units = self.run("systemctl list-units --all --plain --no-legend 'sshlift*'")[1].strip()
+        return code == 0 and out.strip() == self.clean and not units and self.offer() == CLASSICAL
+
+    def back_to_start(self, what, seconds=100):
+        good = self.wait(self.is_clean, seconds)
+        detail = "" if good else self.run(
+            f"sudo ls -la /etc/ssh/sshd_config.d {HOME}; sudo cat {HOME}/state.json;"
+            " systemctl list-units --all 'sshlift*'; sudo journalctl -n 30 --no-pager -u 'sshlift*'")[1]
+        self.check(what, good, detail + str(self.offer()))
+
+    def crash(self):
+        """Like pulling the plug. Returns whether sshd ever offered the change again."""
+        boot = self.ok("cat /proc/sys/kernel/random/boot_id")
+        self.run("sudo sh -c 'echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger'", limit=5)
+        if not self.wait(lambda: not self.offer(), 30):
+            raise RuntimeError("did not go down")
+        seen = False
+        for _ in range(400):
+            offer = self.offer()
+            seen = seen or len(offer) > 2
+            if offer:
+                code, now = self.run("cat /proc/sys/kernel/random/boot_id", limit=15)
+                if code == 0 and now.strip() != boot:
+                    return seen
+            time.sleep(0.2)
+        raise RuntimeError("did not come back")
+
+    def test(self):
+        with open(PROGRAM, "rb") as program:
+            subprocess.run(self.command() + ["sudo tee /usr/local/bin/sshlift >/dev/null; sudo chmod 755 /usr/local/bin/sshlift"],
+                           stdin=program, check=True)
+        self.ok("echo 'KexAlgorithms " + ",".join(CLASSICAL) + "' |"
+                " sudo tee /etc/ssh/sshd_config.d/10-hardening.conf; sudo systemctl reload ssh")
+        time.sleep(2)
+        self.clean = self.ok(FINGERPRINT)
+        self.check("starts without post-quantum", self.offer() == CLASSICAL, self.offer())
+
+        code, out = self.run("sudo /usr/local/bin/sshlift fix --dry-run")
+        self.check("dry run changes nothing", code == 0 and "Dry run" in out and self.is_clean(), out)
+        code, out = self.run("sudo /usr/local/bin/sshlift fix", say="yes\n")
+        self.check("no terminal, no change", "Nothing was changed" in out and self.is_clean(), out)
+        code, out = self.run("/usr/local/bin/sshlift fix")
+        self.check("needs root", code == 1 and "sudo" in out, out)
+
+        # Confirming.
+        control = f"/tmp/lab-{self.port}-{os.getpid()}"
+        old = subprocess.Popen(self.command("-M", "-S", control) + ["sleep 100000"], stdin=subprocess.DEVNULL)
+        # And a window that is still asking for a password during the change.
+        slow = f"{HERE}/slow-{self.port}"
+        for name in (slow, slow + ".pub"):
+            if os.path.exists(name):
+                os.remove(name)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "secret", "-f", slow], check=True)
+        with open(slow + ".pub") as key:
+            self.run("cat >> ~/.ssh/authorized_keys", say=key.read())
+        with open(slow + ".sh", "w") as script:
+            for line in ("#!/bin/sh", "sleep 25", "echo secret"):
+                print(line, file=script)
+        os.chmod(slow + ".sh", 0o700)
+        prompt = subprocess.Popen(
+            ["ssh", "-i", slow, *OPTIONS[2:4], *OPTIONS[6:], "-p", str(self.port), "lab@127.0.0.1",
+             f"sudo {HOME}/sshlift keep"],
+            env={**os.environ, "SSH_ASKPASS": slow + ".sh", "SSH_ASKPASS_REQUIRE": "force"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        time.sleep(2)
+        code, out = self.fix()
+        self.check("fix", code == 0 and self.is_lifted(), out)
+        code, out = self.run("sudo /usr/local/bin/sshlift fix", "-tt", say="yes\n")
+        self.check("second fix refused", code == 3, out)
+        code, out = self.run(f"sudo {HOME}/sshlift keep", "-S", control)
+        self.check("old connection cannot confirm", code == 1 and "older" in out, out)
+        with open(f"{HERE}/id_lab") as key:
+            self.run("umask 077; cat > /tmp/id", say=key.read())
+        inner = "ssh -i /tmp/id -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR lab@127.0.0.1"
+        code, out = self.run(f"{inner} sudo {HOME}/sshlift keep")
+        self.check("the server cannot confirm itself", code == 1 and "itself" in out, out)
+        code, out = self.run(f"sudo systemd-run -q --wait --pipe {HOME}/sshlift keep")
+        self.check("a service cannot confirm", code == 1 and "not an SSH" in out, out)
+        out = prompt.communicate(timeout=60)[0]
+        self.check("a waiting password prompt cannot confirm", prompt.returncode == 1 and "older" in out, out)
+        code, out = self.run(f"sudo {HOME}/sshlift keep", "-tt")
+        self.check("new login confirms", code == 0 and "Confirmed" in out, out)
+        time.sleep(75)
+        self.check("stays after the deadline", self.is_lifted(), self.offer())
+        self.check("old session survived", old.poll() is None)
+        old.kill()
+        self.crash()
+        self.check("stays after a crash", self.is_lifted(), self.offer())
+        code, out = self.run(f"sudo {HOME}/sshlift undo")
+        self.check("undo later", code == 0, out)
+        self.back_to_start("everything as before", 15)
+
+        # Nobody confirms.
+        code, out = self.fix()
+        self.check("fix again", code == 0 and self.is_lifted(), out)
+        self.back_to_start("undone at the deadline")
+        code, out = self.run(f"sudo {HOME}/sshlift keep")
+        self.check("too late to confirm", code == 1 and "too late" in out, out)
+
+        self.lift()
+        self.run("sudo sh -c 'systemctl stop ssh.socket ssh.service' 2>/dev/null", limit=20)
+        self.back_to_start("sshd stopped: started and undone")
+        self.run("systemctl is-enabled ssh.socket && sudo systemctl restart ssh.socket")
+
+        self.lift()
+        self.check("crash while waiting: never offered again", not self.crash())
+        self.back_to_start("crash while waiting: undone", 30)
+
+        self.lift()
+        self.run(f"echo broken | sudo tee {HOME}/state.json")
+        self.back_to_start("damaged notes: still undone")
+        self.run(f"sudo rm {HOME}/state.json")
+
+        # Failing, dying and hanging at each step.
+        for place in ["armed", "written", "reloaded"]:
+            self.fault(f"fail:{place}")
+            code, out = self.fix()
+            self.check(f"failure when {place} is reported", code == 1, out)
+            self.back_to_start(f"failure when {place}: undone at once", 15)
+            self.broken_fix(f"kill:{place}")
+            self.fault("")
+            self.back_to_start(f"killed when {place}: undone")
+        self.broken_fix("hang:written", 10)
+        self.check("crash halfway: never offered again", not self.crash())
+        self.back_to_start("crash halfway: undone", 30)
+        self.broken_fix("hang:reloaded", 10)
+        self.fault("")
+        self.back_to_start("hanging fix: undone", 170)
+        self.lift()
+        self.fault("kill:removed")
+        died = self.wait(lambda: "ABRT" in self.run("sudo journalctl -b --no-pager -u sshlift-undo.service -n 8")[1], 100)
+        self.check("the undo was killed", died and not self.is_clean())
+        self.fault("")
+        self.back_to_start("undo killed halfway: tried again", 60)
+        self.lift()
+        self.fault("kill:kept")
+        code, out = self.run(f"sudo {HOME}/sshlift keep")
+        self.check("keep was killed", code not in (0, 1), out)
+        self.fault("")
+        time.sleep(80)
+        self.check("killed just after confirming: stays", self.is_lifted(), self.offer())
+        self.run(f"sudo {HOME}/sshlift undo")
+        self.back_to_start("and can be undone", 15)
+
+        # Other people's files.
+        self.lift()
+        self.run(f"echo '# mine' | sudo tee -a {DROP_IN}")
+        code, out = self.run(f"sudo {HOME}/sshlift undo")
+        self.check("an edited file is left alone", code == 5 and self.run(f"test -e {DROP_IN}")[0] == 0, out)
+        self.run(f"sudo rm {DROP_IN}; sudo {HOME}/sshlift undo")
+        self.back_to_start("undo after removing it by hand", 15)
+        self.run("sudo cp -p /etc/ssh/sshd_config /root/kept; sudo sed -i '1i KexAlgorithms "
+                 + ",".join(CLASSICAL) + "' /etc/ssh/sshd_config")
+        code, out = self.run("sudo /usr/local/bin/sshlift fix", "-tt", say="yes\n")
+        self.check("main file wins: refused", code == 3 and "line 1" in out, out)
+        self.run("sudo cp -p /root/kept /etc/ssh/sshd_config")
+        self.back_to_start("the end", 15)
+
+    def guarded(self):
+        try:
+            self.test()
+        except Exception as error:  # a broken machine must not hide the others
+            self.check("the test itself", False, repr(error))
+
+
+threads = [threading.Thread(target=Machine(port).guarded) for port in PORTS]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(f"\n{len(failures)} failed" if failures else "\nall passed")
+sys.exit(bool(failures))

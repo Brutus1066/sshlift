@@ -1,5 +1,6 @@
 //! Command line. Exit codes: 0 every server is protected, 1 failure, 2 invalid
-//! usage, 3 a server could not be checked, 4 a server is not protected.
+//! usage, 3 a server could not be checked or is not one `fix` can change, 4 a
+//! server is not protected, 5 somebody has to look at it.
 
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};
@@ -18,7 +19,7 @@ const AT_ONCE: usize = 16;
 #[command(
     name = "sshlift",
     version,
-    about = "Shows whether SSH servers use post-quantum key exchange.",
+    about = "Shows whether SSH servers use post-quantum key exchange, and turns it on.",
     after_help = "SSHLift by LAZYFROG"
 )]
 struct Cli {
@@ -32,6 +33,27 @@ enum Action {
     Check(CheckArgs),
     /// Show made-up results, without contacting anything
     Demo,
+    /// Turn it on for the SSH server on this machine (Linux, with sudo)
+    ///
+    /// Shows the change first and asks. Undoes it by itself unless you confirm
+    /// with a new login.
+    Fix {
+        /// Show what would change, and stop
+        #[arg(long)]
+        dry_run: bool,
+        /// Minutes to log in again and confirm
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=30))]
+        minutes: u32,
+    },
+    /// Confirm the change, from a new login
+    Keep,
+    /// Take the change back, now or any time later
+    Undo {
+        #[arg(long, hide = true, default_value = "you")]
+        by: String,
+    },
+    /// Show whether a change is waiting, confirmed or undone
+    Status,
 }
 
 #[derive(Args)]
@@ -57,6 +79,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Action::Check(args) => check(args),
         Action::Demo => show_demo(),
+        other => Ok(on_this_server(other)),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -67,6 +90,35 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn on_this_server(action: &Action) -> u8 {
+    use clap::ValueEnum;
+    use sshlift::change::{self, By};
+    use sshlift::server::Stop;
+
+    let result = match action {
+        Action::Fix { dry_run, minutes } => change::fix(*minutes, *dry_run),
+        Action::Keep => change::keep(),
+        Action::Undo { by } => change::undo(By::from_str(by, false).unwrap_or(By::You)),
+        _ => change::status(),
+    };
+    let Err(stop) = result else { return 0 };
+    // Not eprintln, which would panic if the window is gone.
+    let (code, word) = match &stop {
+        Stop::Blocked(_) => (3, "not possible here"),
+        Stop::Failed(_) => (1, "error"),
+        Stop::NeedsYou(_) => (5, "NEEDS YOU"),
+    };
+    let _ = writeln!(io::stderr(), "{word}: {}", stop.text());
+    code
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_this_server(_: &Action) -> u8 {
+    eprintln!("not possible here: run this on the Linux server itself");
+    3
 }
 
 fn check(args: &CheckArgs) -> io::Result<u8> {
