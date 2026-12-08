@@ -1,12 +1,16 @@
 [package]
 name = "sshlift"
 version = "0.2.0"
+authors = ["LAZYFROG"]
 edition = "2024"
 rust-version = "1.89"
 description = "Shows whether SSH servers use post-quantum key exchange, and turns it on with an automatic undo."
 repository = "https://github.com/Brutus1066/sshlift"
 license = "MIT OR Apache-2.0"
-publish = false
+readme = "README.md"
+keywords = ["ssh", "openssh", "post-quantum", "security", "sysadmin"]
+categories = ["command-line-utilities"]
+include = ["src/", "tests/*.rs", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }

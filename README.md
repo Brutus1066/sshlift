@@ -4,6 +4,20 @@ Someone who records your SSH traffic today could decrypt it years from now with 
 
 By LAZYFROG.
 
+![sshlift demo: three made-up servers, one protected and two not](https://iili.io/ozAMGTJ.png)
+
+## Get it
+
+Ready-made files for Windows, Linux x86-64 and Linux ARM64 are on the [releases page](https://github.com/Brutus1066/sshlift/releases), with checksums. Unpack and run; there is nothing to install. The Linux ones run on any distribution.
+
+Or with [Rust](https://rustup.rs) 1.89 or newer:
+
+```sh
+cargo install sshlift
+```
+
+On a server, put it where `sudo` finds it: `sudo install sshlift /usr/local/bin/`.
+
 ## Check
 
 Servers announce what they support in clear text to anyone who connects, so this needs no login and no key, and changes nothing. It works from Windows and Linux.
@@ -18,7 +32,8 @@ sshlift demo              # made-up results, contacts nothing
 ```
 hardened.example    NOT PROTECTED  OpenSSH_9.6p1 Ubuntu-3ubuntu13
     you get  curve25519-sha256
-    This version offers it by default, so a setting on the server has probably turned it off. To see what would turn it on, run there: sudo sshlift fix --dry-run
+    This version offers it by default, so a setting on the server has probably turned it
+    off. To see what would turn it on, run there: sudo sshlift fix --dry-run
 ```
 
 - **PROTECTED**: the server offers `mlkem768x25519-sha256`, `sntrup761x25519-sha512` or another reviewed hybrid.
@@ -45,11 +60,15 @@ sudo sshlift fix --dry-run   # show the change and stop
 sudo sshlift fix             # show it, ask, and apply it
 ```
 
+![sshlift fix showing the new file, asking, and applying it](https://iili.io/ozAMhEN.png)
+
 Then open a **new** window on your own computer, log in again, and confirm with the command it shows:
 
 ```sh
 sudo /var/lib/sshlift/sshlift keep
 ```
+
+![Confirming from a new login](https://iili.io/ozAMevn.png)
 
 If you cannot log in, do nothing. After 3 minutes (`--minutes`) the old settings come back by themselves.
 
@@ -70,18 +89,13 @@ It does not upgrade OpenSSH. If yours is too old, upgrade the operating system. 
 
 ## Build
 
-With [Rust](https://rustup.rs) 1.89 or newer:
-
 ```sh
-cargo install --path .
-sudo install ~/.cargo/bin/sshlift /usr/local/bin/   # on a server, so that sudo finds it
-```
-
-For a server without Rust, build one file that runs on any x86-64 Linux:
-
-```sh
+cargo build --release
+# one file that runs on any x86-64 Linux:
 cargo build --release --target x86_64-unknown-linux-musl
 ```
+
+Release files are built by GitHub Actions from the tagged source. `gh attestation verify FILE --repo Brutus1066/sshlift` shows that a download came from there.
 
 ## What it does not mean
 

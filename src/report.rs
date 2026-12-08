@@ -108,7 +108,9 @@ pub fn print(reports: &[Report], verbose: bool, out: &mut impl Write) -> io::Res
             writeln!(out, "    all      {}", report.all_offered.join(", "))?;
         }
         for note in &report.notes {
-            writeln!(out, "    {note}")?;
+            for line in wrap(note, 84) {
+                writeln!(out, "    {line}")?;
+            }
         }
     }
     if reports.len() > 1 {
@@ -124,11 +126,26 @@ pub fn print(reports: &[Report], verbose: bool, out: &mut impl Write) -> io::Res
     if reports.iter().any(|r| r.status == Status::Protected) {
         writeln!(
             out,
-            "\nProtected means recorded traffic cannot be decrypted later by a quantum computer, \
+            "\nProtected means recorded traffic cannot be decrypted later by a quantum computer,\n\
              when your ssh uses one of these too."
         )?;
     }
     Ok(())
+}
+
+/// Breaks at spaces, so that a long note does not split words in a terminal.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.len() + 1 + word.len() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.into()),
+        }
+    }
+    lines
 }
 
 /// `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3` is shown as `OpenSSH_9.6p1 Ubuntu-3`.
@@ -143,4 +160,17 @@ fn paint(text: &str, color: &str) -> String {
         return text.into();
     }
     format!("\x1b[1;{color}m{text}\x1b[0m")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_notes_break_between_words() {
+        assert_eq!(super::wrap("aaa bbb ccc", 7), ["aaa bbb", "ccc"]);
+        assert_eq!(
+            super::wrap("a-word-too-long-to-fit b", 5),
+            ["a-word-too-long-to-fit", "b"]
+        );
+        assert!(super::wrap("", 5).is_empty());
+    }
 }
