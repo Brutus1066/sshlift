@@ -18,7 +18,9 @@ cargo install sshlift
 
 On a server, put it where `sudo` finds it: `sudo install sshlift /usr/local/bin/`.
 
-## Check
+## Usage
+
+### Check
 
 Servers announce what they support in clear text to anyone who connects, so this needs no login and no key, and changes nothing. It works from Windows and Linux.
 
@@ -51,7 +53,7 @@ hardened.example    NOT PROTECTED  OpenSSH_9.6p1 Ubuntu-3ubuntu13
 
 Exit codes: `0` all protected, `1` failure, `2` wrong usage, `3` something could not be checked or is not a server `fix` can change, `4` something is not protected, `5` a person has to look at it.
 
-## Fix
+### Fix
 
 On the server itself (Debian, Ubuntu and systems based on them):
 
