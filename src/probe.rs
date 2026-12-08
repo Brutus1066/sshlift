@@ -30,8 +30,10 @@ pub fn probe(host: &str, port: u16, timeout: Duration) -> Result<Offer, String> 
         .map_err(|_| "no such host".to_string())?
         .collect();
     let mut last = "no such host".to_string();
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, remaining(deadline)?) {
+    for (index, address) in addresses.iter().enumerate() {
+        // A dead first address, often IPv6, must leave time for the others.
+        let share = remaining(deadline)? / (addresses.len() - index) as u32;
+        match TcpStream::connect_timeout(address, share) {
             Ok(stream) => return converse(stream, deadline),
             Err(error) => last = explain(&error),
         }
@@ -220,9 +222,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_web_server_is_called_what_it_is() {
-        let answer = b"HTTP/1.1 400 Bad Request
-
-<html>";
+        let answer = b"HTTP/1.1 400 Bad Request\r\n\r\n<html>";
         let error = read_offer(&mut answer.as_slice()).unwrap_err();
         assert_eq!(error.to_string(), "this is not an SSH server");
     }

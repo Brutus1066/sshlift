@@ -58,11 +58,13 @@ How it works:
 - The change is one new file, `/etc/ssh/sshd_config.d/00-sshlift.conf`. It keeps the key exchanges your server already allowed and puts the post-quantum ones in front. No existing file is edited, and nothing about logins, users or keys changes.
 - The undo is armed before the change is made: a systemd timer for the deadline, and a service that runs at boot before SSH starts. Neither needs SSH, the network, or `sshlift fix` to still be running.
 - Only a new connection from another computer can confirm. The window you already had open proves nothing.
-- It refuses when anything is unusual, such as custom `sshd` options, a setting that would overrule the new file, or files that others can write to.
+- It refuses when anything is unusual, such as SSH settings that somebody edited but never loaded, custom `sshd` options, a setting that would overrule the new file, or files that others can write to.
 
 `sudo sshlift status` shows where things stand, and `sudo sshlift undo` takes the change back at any time.
 
 **Have another way in**, such as your host's web console, before changing SSH on any server. The undo covers this change. It cannot help with a broken disk, a firewall, or someone else editing the same files.
+
+If you reach the server through a tunnel that ends on the server itself, such as Cloudflare Tunnel, your logins look local and cannot confirm. The change is then undone.
 
 It does not upgrade OpenSSH. If yours is too old, upgrade the operating system. It also does not switch off the older methods, so older clients can still log in.
 
@@ -89,7 +91,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ## Courtesy
 
-Check only servers you run or are allowed to check. Each visit appears in the server's log as a connection from `SSHLift` that closed before logging in.
+Check only servers you run or are allowed to check. Each visit appears in the server's log as a connection from `SSHLift` that closed before logging in. Many visits in a short time can get your address blocked by tools such as fail2ban.
 
 ## Tested against
 

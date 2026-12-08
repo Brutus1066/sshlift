@@ -78,6 +78,10 @@ pub fn fix(minutes: u32, dry_run: bool) -> Outcome<()> {
         )));
     }
     let found = server::inspect()?;
+    let time = match minutes {
+        1 => "1 minute".to_string(),
+        _ => format!("{minutes} minutes"),
+    };
     let list = match &found.decision {
         Decision::Nothing(has) => {
             say!(
@@ -100,7 +104,7 @@ pub fn fix(minutes: u32, dry_run: bool) -> Outcome<()> {
         say!("         + {line}");
     }
     say!("Then       reload {SERVICE}. Open sessions stay open");
-    say!("Undo       by itself after {minutes} minutes, or at a reboot, unless you confirm");
+    say!("Undo       by itself after {time}, or at a reboot, unless you confirm");
     say!("           with a new login from another computer");
     if dry_run {
         say!("\nDry run: nothing was changed.");
@@ -144,13 +148,13 @@ pub fn fix(minutes: u32, dry_run: bool) -> Outcome<()> {
         return match undo_locked(Some(state), By::You) {
             Ok(()) => Err(Stop::Failed("undone, SSH is as it was before".into())),
             Err(undo) => Err(Stop::NeedsYou(format!(
-                "undoing it failed as well: {}. It will be tried again within {minutes} minutes. \
+                "undoing it failed as well: {}. It will be tried again within {time}. \
                  Do not close this window",
                 undo.text()
             ))),
         };
     }
-    say!("\nThe change is in use. It will be undone in {minutes} minutes.");
+    say!("\nThe change is in use. It will be undone in {time}.");
     say!("Now open a NEW window on your own computer, log in again, and run:\n");
     say!("    sudo {HOME}/sshlift keep\n");
     say!("If you cannot log in, do nothing. The old settings come back by themselves.");
@@ -234,7 +238,7 @@ fn apply(state: &mut State, dump: &str) -> Outcome<()> {
     systemctl(&["reload", SERVICE])?;
     fault("reloaded")?;
     server::wait_for(&now, &state.after)?;
-    state.reloaded_at = uptime()?;
+    state.reloaded_at = server::uptime()?;
     state.phase = Phase::Waiting;
     save(state)
 }
@@ -334,12 +338,15 @@ pub fn undo(by: By) -> Outcome<()> {
         return Ok(());
     }
     let _lock = lock(by)?;
-    let state = match load() {
-        Ok(state) => state,
+    let Ok(state) = load() else {
         // The undo must still work when its notes are damaged.
-        Err(_) if by != By::You => None,
-        Err(error) => return Err(error),
+        take_back(None, by)?;
+        let notes = home("state.json");
+        return fs::remove_file(&notes).map_err(|e| failed("state.json", e));
     };
+    if by == By::You && state.as_ref().is_some_and(|s| s.phase == Phase::Kept) {
+        server::no_unread_edits()?;
+    }
     undo_locked(state, by)
 }
 
@@ -347,19 +354,22 @@ fn undo_locked(state: Option<State>, by: By) -> Outcome<()> {
     match state.as_ref().map(|s| s.phase) {
         Some(Phase::Kept) if by != By::You => {
             disarm();
-            return Ok(());
+            Ok(())
         }
         Some(Phase::Undone) => {
             disarm();
             say!("Nothing to undo.");
-            return Ok(());
+            Ok(())
         }
         None if by == By::You => {
             say!("Nothing to undo.");
-            return Ok(());
+            Ok(())
         }
-        _ => {}
+        _ => take_back(state, by),
     }
+}
+
+fn take_back(state: Option<State>, by: By) -> Outcome<()> {
     let found = match &state {
         Some(state) => ours(state)?,
         None => marked()?,
@@ -467,7 +477,7 @@ pub fn status() -> Outcome<()> {
         }
         Phase::Waiting => {
             let left = (u64::from(state.minutes) * 60)
-                .saturating_sub(uptime()?.saturating_sub(state.reloaded_at) / 100);
+                .saturating_sub(server::uptime()?.saturating_sub(state.reloaded_at) / 100);
             say!("A change is in use and will be undone in about {left} seconds.");
             say!(
                 "To keep it, log in again from another computer and run: sudo {HOME}/sshlift keep"
@@ -556,17 +566,6 @@ fn lock(by: By) -> Outcome<File> {
         std::thread::sleep(Duration::from_secs(1));
     }
     Err(Stop::Failed("another sshlift does not finish".into()))
-}
-
-/// Hundredths of a second since boot, as in `/proc/PID/stat`.
-fn uptime() -> Outcome<u64> {
-    let text = fs::read_to_string("/proc/uptime").map_err(|e| failed("/proc/uptime", e))?;
-    let seconds = text
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse::<f64>().ok());
-    let seconds = seconds.ok_or_else(|| Stop::Failed("cannot read /proc/uptime".into()))?;
-    Ok((seconds * 100.0) as u64)
 }
 
 /// Lets the lab break things at an exact moment. Not in normal builds.

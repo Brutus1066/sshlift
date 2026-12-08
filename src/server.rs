@@ -4,9 +4,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::{kex, plan, probe};
 
@@ -187,6 +187,7 @@ pub fn inspect() -> Outcome<Inspection> {
              without reloading. Sort that out first",
         );
     }
+    no_unread_edits()?;
     let decision = plan::decide(&before, &supported());
     if let plan::Decision::Change(list) = &decision {
         let main = fs::read_to_string("/etc/ssh/sshd_config")
@@ -215,6 +216,56 @@ pub fn inspect() -> Outcome<Inspection> {
         before,
         decision,
     })
+}
+
+/// Our reload would also switch on whatever somebody edited and never loaded,
+/// such as a login rule, and our undo would not take that back.
+pub fn no_unread_edits() -> Outcome<()> {
+    let folder = Path::new("/etc/ssh/sshd_config.d");
+    let mut paths = vec![PathBuf::from("/etc/ssh/sshd_config"), folder.into()];
+    let entries = fs::read_dir(folder).map_err(|e| failed("/etc/ssh/sshd_config.d", e))?;
+    for entry in entries {
+        paths.push(
+            entry
+                .map_err(|e| failed("/etc/ssh/sshd_config.d", e))?
+                .path(),
+        );
+    }
+    // Set by every start and reload, in microseconds since boot.
+    let loaded = property(SERVICE, "StateChangeTimestampMonotonic")?;
+    let loaded: u64 = loaded
+        .parse()
+        .map_err(|e| failed("cannot tell when sshd read its settings", e))?;
+    let since_load =
+        Duration::from_millis(uptime()? * 10).saturating_sub(Duration::from_micros(loaded));
+    for path in paths {
+        let info = fs::metadata(&path).map_err(|e| failed(&path.display().to_string(), e))?;
+        // The change time, because `cp -p` and others set the other one.
+        let changed = Duration::new(info.ctime().max(0) as u64, info.ctime_nsec() as u32);
+        let since_change = (SystemTime::UNIX_EPOCH + changed)
+            .elapsed()
+            .unwrap_or_default();
+        if since_change < since_load {
+            return blocked(format!(
+                "{} changed after sshd last read its settings, and a reload would switch that on \
+                 too. If it is meant to be there, run: sudo systemctl reload {SERVICE}\n\
+                 Then check that you can still log in, and try again",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Hundredths of a second since boot, as in `/proc/PID/stat`.
+pub fn uptime() -> Outcome<u64> {
+    let text = fs::read_to_string("/proc/uptime").map_err(|e| failed("/proc/uptime", e))?;
+    let seconds = text
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok());
+    let seconds = seconds.ok_or_else(|| Stop::Failed("cannot read /proc/uptime".into()))?;
+    Ok((seconds * 100.0) as u64)
 }
 
 pub fn need_root() -> Outcome<()> {
@@ -250,7 +301,7 @@ pub fn sync_folder_of(path: &Path) -> Outcome<()> {
         .map_err(|e| failed(&folder.display().to_string(), e))
 }
 
-fn write_beside(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<std::path::PathBuf> {
+fn write_beside(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<PathBuf> {
     // Not ending in .conf, so sshd never reads a half-written file.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let beside = path.with_file_name(format!(".{name}.new"));

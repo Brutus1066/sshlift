@@ -92,6 +92,7 @@ class Machine:
         """A fix that has to be cut short with the undo armed."""
         self.fault(fault)
         code, out = self.fix(limit)
+        time.sleep(2)  # sshd refuses logins for a moment while it reloads
         armed = self.run("systemctl is-active sshlift-undo.timer")[1].strip()
         there = self.run(f"test -e {DROP_IN}")[0] == 0
         if code == 0 or armed != "active" or there != (not fault.endswith("armed")):
@@ -210,7 +211,13 @@ class Machine:
         self.lift()
         self.run(f"echo broken | sudo tee {HOME}/state.json")
         self.back_to_start("damaged notes: still undone")
-        self.run(f"sudo rm {HOME}/state.json")
+        code, out = self.run("sudo sshlift status")
+        self.check("damaged notes: usable again", code == 0, out)
+        self.lift()
+        self.run(f"echo broken | sudo tee {HOME}/state.json")
+        code, out = self.run("sudo sshlift undo")
+        self.check("damaged notes: undo by hand", code == 0, out)
+        self.back_to_start("damaged notes: all undone", 15)
 
         # Failing, dying and hanging at each step.
         for place in ["armed", "written", "reloaded"]:
@@ -250,8 +257,33 @@ class Machine:
         self.check("an edited file is left alone", code == 5 and self.run(f"test -e {DROP_IN}")[0] == 0, out)
         self.run(f"sudo rm {DROP_IN}; sudo {HOME}/sshlift undo")
         self.back_to_start("undo after removing it by hand", 15)
+
+        # An edit that nobody loaded yet. It must not ride along with our reload.
+        pending = "/etc/ssh/sshd_config.d/20-pending.conf"
+        self.ok(f"echo 'AllowUsers nobody' | sudo tee {pending}; sudo touch -d 2020-01-01 {pending};"
+                " sudo systemctl daemon-reload")
+        code, out = self.run("sudo sshlift fix", "-tt", say="yes\n")
+        self.check("unread edit: refused", code == 3 and "changed after sshd" in out, out)
+        self.check("unread edit: still not active", self.run("true")[0] == 0)
+        self.ok(f"sudo rm {pending}; sudo systemctl reload ssh")
+        time.sleep(2)
+        self.lift()
+        self.ok("sudo mkdir -p -m 700 /root/.ssh; sudo cp ~/.ssh/authorized_keys /root/.ssh/")
+        root = [part.replace("lab@", "root@") for part in self.command()]
+        done = subprocess.run(root + [f"{HOME}/sshlift keep"], stdin=subprocess.DEVNULL, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.check("root can confirm", done.returncode == 0, done.stdout)
+        self.ok(f"echo 'AllowUsers nobody' | sudo tee {pending}")
+        code, out = self.run("sudo sshlift undo")
+        self.check("unread edit: later undo refused too", code == 3 and self.is_lifted(), out)
+        self.ok(f"sudo rm {pending}; sudo systemctl reload ssh")
+        time.sleep(2)
+        self.ok("sudo sshlift undo")
+        self.back_to_start("and then undone", 15)
+
         self.run("sudo cp -p /etc/ssh/sshd_config /root/kept; sudo sed -i '1i KexAlgorithms "
-                 + ",".join(CLASSICAL) + "' /etc/ssh/sshd_config")
+                 + ",".join(CLASSICAL) + "' /etc/ssh/sshd_config; sudo systemctl reload ssh")
+        time.sleep(2)
         code, out = self.run("sudo /usr/local/bin/sshlift fix", "-tt", say="yes\n")
         self.check("main file wins: refused", code == 3 and "line 1" in out, out)
         self.run("sudo cp -p /root/kept /etc/ssh/sshd_config")
