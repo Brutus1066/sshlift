@@ -1,0 +1,146 @@
+//! What a visit found, as text or JSON.
+
+use std::io::{self, Write};
+
+use serde::Serialize;
+
+use crate::kex;
+use crate::probe::Offer;
+use crate::target::Target;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    NotProtected,
+    Unknown,
+    Protected,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub status: Status,
+    pub banner: Option<String>,
+    /// Post-quantum key exchanges the server offers.
+    pub offers: Vec<String>,
+    pub all_offered: Vec<String>,
+    /// What your own ssh would end up using.
+    pub yours: Option<String>,
+    pub yours_is_protected: Option<bool>,
+    pub pq_host_key: bool,
+    pub notes: Vec<String>,
+}
+
+impl Report {
+    pub fn failed(target: &Target, why: String) -> Self {
+        Self {
+            name: target.name.clone(),
+            host: target.host.clone(),
+            port: target.port,
+            status: Status::Unknown,
+            banner: None,
+            offers: Vec::new(),
+            all_offered: Vec::new(),
+            yours: None,
+            yours_is_protected: None,
+            pq_host_key: false,
+            notes: vec![why],
+        }
+    }
+
+    pub fn from_offer(target: &Target, offer: &Offer) -> Self {
+        let mut report = Self::failed(target, String::new());
+        report.notes.clear();
+        report.all_offered = offer.kex.clone();
+        report.all_offered.retain(|name| !kex::is_marker(name));
+        report.offers = report.all_offered.clone();
+        report.offers.retain(|name| kex::is_hybrid(name));
+        report.pq_host_key = kex::has_pq_signature(&offer.host_keys);
+        report.banner = Some(offer.banner.clone());
+        report.yours = kex::negotiate(&target.client_kex, &offer.kex).map(String::from);
+        report.yours_is_protected = report.yours.as_deref().map(kex::is_hybrid);
+        if report.offers.is_empty() {
+            report.status = Status::NotProtected;
+            report.notes.push(kex::advice(&offer.banner).into());
+        } else {
+            report.status = Status::Protected;
+            if report.yours_is_protected == Some(false) {
+                report.notes.push(
+                    "The server can do it, but your own ssh would not. Update it, or look at \
+                     KexAlgorithms in your SSH settings."
+                        .into(),
+                );
+            } else if !target.client_kex.is_empty() && report.yours.is_none() {
+                report
+                    .notes
+                    .push("Your own ssh shares no key exchange with this server.".into());
+            }
+        }
+        report
+    }
+}
+
+pub fn print(reports: &[Report], verbose: bool, out: &mut impl Write) -> io::Result<()> {
+    let width = reports
+        .iter()
+        .map(|r| r.name.len())
+        .max()
+        .unwrap_or(0)
+        .min(32);
+    for report in reports {
+        let (word, color) = match report.status {
+            Status::Protected => ("PROTECTED", "32"),
+            Status::NotProtected => ("NOT PROTECTED", "31"),
+            Status::Unknown => ("NOT CHECKED", "33"),
+        };
+        let word = paint(&format!("{word:<13}"), color);
+        let software = report.banner.as_deref().map_or("", software);
+        writeln!(out, "{:<width$}  {word}  {software}", report.name)?;
+        if report.status == Status::Protected {
+            writeln!(out, "    offers   {}", report.offers.join(", "))?;
+        }
+        if let Some(yours) = &report.yours {
+            writeln!(out, "    you get  {yours}")?;
+        }
+        if verbose && !report.all_offered.is_empty() {
+            writeln!(out, "    all      {}", report.all_offered.join(", "))?;
+        }
+        for note in &report.notes {
+            writeln!(out, "    {note}")?;
+        }
+    }
+    if reports.len() > 1 {
+        let count = |status| reports.iter().filter(|r| r.status == status).count();
+        writeln!(
+            out,
+            "\n{} protected, {} not protected, {} not checked",
+            count(Status::Protected),
+            count(Status::NotProtected),
+            count(Status::Unknown)
+        )?;
+    }
+    if reports.iter().any(|r| r.status == Status::Protected) {
+        writeln!(
+            out,
+            "\nProtected means recorded traffic cannot be decrypted later by a quantum computer, \
+             when your ssh uses one of these too."
+        )?;
+    }
+    Ok(())
+}
+
+/// `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3` is shown as `OpenSSH_9.6p1 Ubuntu-3`.
+fn software(banner: &str) -> &str {
+    banner.splitn(3, '-').nth(2).unwrap_or(banner)
+}
+
+/// Color is extra; the words say everything. https://no-color.org
+fn paint(text: &str, color: &str) -> String {
+    use std::io::IsTerminal;
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) || !io::stdout().is_terminal() {
+        return text.into();
+    }
+    format!("\x1b[1;{color}m{text}\x1b[0m")
+}
