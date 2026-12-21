@@ -1,6 +1,7 @@
 //! The sshd on this machine: what it runs with, and careful access to the few
 //! files involved. Linux only.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -103,10 +104,18 @@ fn supported() -> Vec<&'static str> {
 
 /// What the running sshd really offers, seen from outside.
 pub fn live(dump: &str) -> Result<Vec<String>, String> {
-    let (host, port) = plan::local_address(dump).ok_or("no address to reach sshd on")?;
-    let mut offer = probe::probe(&host, port, Duration::from_secs(5))?.kex;
-    offer.retain(|name| !kex::is_marker(name));
-    Ok(offer)
+    let mut last = "no address to reach sshd on".to_string();
+    for (host, port) in plan::local_addresses(dump) {
+        match probe::probe(&host, port, Duration::from_secs(5)) {
+            Ok(offer) => {
+                let mut kex = offer.kex;
+                kex.retain(|name| !kex::is_marker(name));
+                return Ok(kex);
+            }
+            Err(why) => last = why,
+        }
+    }
+    Err(last)
 }
 
 /// Waits for the running sshd to offer exactly this, as after a reload.
@@ -187,7 +196,7 @@ pub fn inspect() -> Outcome<Inspection> {
              without reloading. Sort that out first",
         );
     }
-    no_unread_edits()?;
+    no_unread_edits(&dump)?;
     let decision = plan::decide(&before, &supported());
     if let plan::Decision::Change(list) = &decision {
         let main = fs::read_to_string("/etc/ssh/sshd_config")
@@ -218,19 +227,55 @@ pub fn inspect() -> Outcome<Inspection> {
     })
 }
 
+/// Everything sshd reads when it loads: its settings, whatever they include,
+/// the folders where a file may have come or gone, and the host keys.
+fn read_at_load(dump: &str) -> Outcome<BTreeSet<PathBuf>> {
+    let mut paths = BTreeSet::from([PathBuf::from("/etc/ssh/sshd_config.d")]);
+    let keys = plan::settings(dump, "hostkey").map(PathBuf::from);
+    paths.extend(keys.filter(|path| path.exists()));
+    let mut to_read = vec![PathBuf::from("/etc/ssh/sshd_config")];
+    while let Some(path) = to_read.pop() {
+        if !paths.insert(path.clone()) {
+            continue;
+        }
+        let text = fs::read(&path).map_err(|e| failed(&path.display().to_string(), e))?;
+        for pattern in plan::includes(&String::from_utf8_lossy(&text)) {
+            let (folder, name) = pattern.rsplit_once('/').unwrap_or(("", &pattern));
+            if pattern.contains(['[', '\\']) || folder.contains(['*', '?']) {
+                return blocked(format!(
+                    "{} includes {pattern}, and SSHLift cannot tell which files that means",
+                    path.display()
+                ));
+            }
+            if !name.contains(['*', '?']) {
+                to_read.extend(Some(PathBuf::from(&pattern)).filter(|file| file.is_file()));
+                continue;
+            }
+            let folder = Path::new(folder);
+            let error = |e| failed(&folder.display().to_string(), e);
+            let entries = match fs::read_dir(folder) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                entries => entries.map_err(error)?,
+            };
+            paths.insert(folder.into());
+            for entry in entries {
+                let file = entry.map_err(error)?.path();
+                let is_named = file
+                    .file_name()
+                    .is_some_and(|n| plan::fits(name, &n.to_string_lossy()));
+                if is_named && file.is_file() {
+                    to_read.push(file);
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
 /// Our reload would also switch on whatever somebody edited and never loaded,
 /// such as a login rule, and our undo would not take that back.
-pub fn no_unread_edits() -> Outcome<()> {
-    let folder = Path::new("/etc/ssh/sshd_config.d");
-    let mut paths = vec![PathBuf::from("/etc/ssh/sshd_config"), folder.into()];
-    let entries = fs::read_dir(folder).map_err(|e| failed("/etc/ssh/sshd_config.d", e))?;
-    for entry in entries {
-        paths.push(
-            entry
-                .map_err(|e| failed("/etc/ssh/sshd_config.d", e))?
-                .path(),
-        );
-    }
+pub fn no_unread_edits(dump: &str) -> Outcome<()> {
+    let paths = read_at_load(dump)?;
     // Set by every start and reload, in microseconds since boot.
     let loaded = property(SERVICE, "StateChangeTimestampMonotonic")?;
     let loaded: u64 = loaded
@@ -239,9 +284,14 @@ pub fn no_unread_edits() -> Outcome<()> {
     let since_load =
         Duration::from_millis(uptime()? * 10).saturating_sub(Duration::from_micros(loaded));
     for path in paths {
-        let info = fs::metadata(&path).map_err(|e| failed(&path.display().to_string(), e))?;
-        // The change time, because `cp -p` and others set the other one.
-        let changed = Duration::new(info.ctime().max(0) as u64, info.ctime_nsec() as u32);
+        let error = |e| failed(&path.display().to_string(), e);
+        let of = |info: fs::Metadata| {
+            // The change time, because `cp -p` and others set the other one.
+            Duration::new(info.ctime().max(0) as u64, info.ctime_nsec() as u32)
+        };
+        // Of a link, and of what it leads to.
+        let changed = of(fs::metadata(&path).map_err(error)?)
+            .max(of(fs::symlink_metadata(&path).map_err(error)?));
         let since_change = (SystemTime::UNIX_EPOCH + changed)
             .elapsed()
             .unwrap_or_default();
@@ -301,10 +351,15 @@ pub fn sync_folder_of(path: &Path) -> Outcome<()> {
         .map_err(|e| failed(&folder.display().to_string(), e))
 }
 
-fn write_beside(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<PathBuf> {
-    // Not ending in .conf, so sshd never reads a half-written file.
+/// Where a file is written before it gets its name. Not ending in .conf, so
+/// sshd never reads a half-written one.
+pub fn beside(path: &Path) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let beside = path.with_file_name(format!(".{name}.new"));
+    path.with_file_name(format!(".{name}.new"))
+}
+
+fn write_beside(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<PathBuf> {
+    let beside = beside(path);
     let _ = fs::remove_file(&beside);
     let mut file = OpenOptions::new()
         .write(true)

@@ -16,6 +16,19 @@ pub struct Target {
     pub via: Option<&'static str>,
 }
 
+impl Target {
+    /// The text as it stands: a host, on the usual port.
+    pub fn plain(name: &str, host: &str) -> Self {
+        Self {
+            name: name.into(),
+            host: host.into(),
+            port: 22,
+            client_kex: Vec::new(),
+            via: None,
+        }
+    }
+}
+
 /// `host`, `user@host`, `host:port` or `[v6]:port`. Anything that could be
 /// taken for an option or a command is refused.
 pub fn parse(text: &str) -> Result<(String, Option<u16>), String> {
@@ -31,7 +44,14 @@ pub fn parse(text: &str) -> Result<(String, Option<u16>), String> {
         let (host, after) = rest
             .split_once(']')
             .ok_or_else(|| format!("{text:?} is missing a ]"))?;
-        (host, after.strip_prefix(':'))
+        match after.strip_prefix(':') {
+            None if !after.is_empty() => {
+                return Err(format!(
+                    "{text:?} has something other than :port after the ]"
+                ));
+            }
+            port => (host, port),
+        }
     } else {
         match place.split_once(':') {
             // More than one colon is a bare IPv6 address.
@@ -58,13 +78,8 @@ pub fn parse(text: &str) -> Result<(String, Option<u16>), String> {
 pub fn resolve(text: &str, use_ssh: bool) -> Result<Target, String> {
     let (host, port) = parse(text)?;
     let plain = host.rsplit_once('@').map_or(host.as_str(), |(_, h)| h);
-    let mut target = Target {
-        name: text.into(),
-        host: plain.into(),
-        port: port.unwrap_or(22),
-        client_kex: Vec::new(),
-        via: None,
-    };
+    let mut target = Target::plain(text, plain);
+    target.port = port.unwrap_or(22);
     if !use_ssh {
         return Ok(target);
     }
@@ -219,6 +234,7 @@ mod tests {
             "h:0",
             "h:70000",
             "[::1",
+            "[::1]22",
             ":22",
         ] {
             assert!(parse(text).is_err(), "{text:?}");

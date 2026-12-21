@@ -111,16 +111,84 @@ pub fn other_settings(dump: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Where this machine can reach its own sshd.
-pub fn local_address(dump: &str) -> Option<(String, u16)> {
-    let first = setting(dump, "listenaddress")?.split_whitespace().next()?;
-    let (host, port) = first.rsplit_once(':')?;
-    let host = match host.trim_matches(['[', ']']) {
-        "0.0.0.0" => "127.0.0.1",
-        "::" => "::1",
-        other => other,
+/// Every value of a setting that may be there more than once.
+pub fn settings<'a>(dump: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
+    dump.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(move |(k, _)| *k == key)
+        .map(|(_, value)| value.trim())
+}
+
+/// Where this machine can reach its own sshd. All of them, because sshd lists
+/// an IPv6 address also where IPv6 is switched off.
+pub fn local_addresses(dump: &str) -> Vec<(String, u16)> {
+    let one = |value: &str| {
+        let (host, port) = value.split_whitespace().next()?.rsplit_once(':')?;
+        let host = match host.trim_matches(['[', ']']) {
+            "0.0.0.0" => "127.0.0.1",
+            "::" => "::1",
+            other => other,
+        };
+        Some((host.into(), port.parse().ok()?))
     };
-    Some((host.into(), port.parse().ok()?))
+    settings(dump, "listenaddress").filter_map(one).collect()
+}
+
+/// The files and patterns that `Include` lines name, wherever they stand.
+/// Relative ones are in /etc/ssh.
+pub fn includes(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let end = line.find(|c: char| c.is_whitespace() || c == '=' || c == '"');
+        let (key, value) = line.split_at(end.unwrap_or(line.len()));
+        if !key.eq_ignore_ascii_case("include") {
+            continue;
+        }
+        let value = value.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+        // In quotes a name may hold spaces.
+        for (index, part) in value.split('"').enumerate() {
+            let names: Vec<&str> = match index % 2 {
+                1 => vec![part],
+                _ => part.split_whitespace().collect(),
+            };
+            for name in names.into_iter().filter(|name| !name.is_empty()) {
+                found.push(match name.starts_with('/') {
+                    true => name.into(),
+                    false => format!("/etc/ssh/{name}"),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Whether a file name fits a pattern with `*` and `?`.
+pub fn fits(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), name.chars().collect());
+    // As in a shell, a pattern does not reach hidden files.
+    if name.first() == Some(&'.') && pattern.first() != Some(&'.') {
+        return false;
+    }
+    let (mut p, mut n, mut star) = (0, 0, None);
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, n));
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some((at, from)) = star {
+            // Let the last star take one more.
+            star = Some((at, from + 1));
+            p = at + 1;
+            n = from + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
 }
 
 /// The command in `systemctl show -p ExecStart`.
@@ -216,12 +284,52 @@ mod tests {
     fn reads_what_sshd_prints() {
         let dump = "port 22\nlistenaddress [::]:22\nlistenaddress 0.0.0.0:22\nkexalgorithms a,b\n";
         assert_eq!(key_exchanges(dump), ["a", "b"]);
-        assert_eq!(local_address(dump), Some(("::1".into(), 22)));
+        let both = vec![("::1".to_string(), 22), ("127.0.0.1".to_string(), 22)];
+        assert_eq!(local_addresses(dump), both);
         assert_eq!(
-            local_address("listenaddress 10.0.0.5:2222"),
-            Some(("10.0.0.5".into(), 2222))
+            local_addresses("listenaddress 10.0.0.5:2222"),
+            [("10.0.0.5".to_string(), 2222)]
         );
         assert_eq!(other_settings(dump).len(), 3);
+    }
+
+    #[test]
+    fn finds_every_include() {
+        let text = "#Include /no\nInclude /etc/ssh/sshd_config.d/*.conf\n include=more.conf \"a b\" /x/y\n\
+                    Match User me\n\tINCLUDE\t\"/q.conf\"\nIncludes z\n";
+        assert_eq!(
+            includes(text),
+            [
+                "/etc/ssh/sshd_config.d/*.conf",
+                "/etc/ssh/more.conf",
+                "/etc/ssh/a b",
+                "/x/y",
+                "/q.conf"
+            ]
+        );
+    }
+
+    #[test]
+    fn patterns() {
+        for (pattern, name) in [
+            ("*.conf", "a.conf"),
+            ("*", "a"),
+            ("a*b*c", "aXbYbc"),
+            ("?.conf", "a.conf"),
+            (".*", ".x"),
+            ("a", "a"),
+        ] {
+            assert!(fits(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [
+            ("*.conf", "a.conf.old"),
+            ("*.conf", ".a.conf"),
+            ("?", "ab"),
+            ("a*b", "ac"),
+            ("a", ""),
+        ] {
+            assert!(!fits(pattern, name), "{pattern} {name}");
+        }
     }
 
     #[test]

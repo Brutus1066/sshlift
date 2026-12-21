@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Breaks `sshlift fix` in every way we could think of, on the lab machines.
 
-Usage, next to lab.sh after `lab.sh up`: fix_test.py SSHLIFT [PORT...]
+Usage, next to id_lab after `lab.sh up [COPIES]`: fix_test.py [--copies N] SSHLIFT [PORT...]
 SSHLIFT is a Linux build with `--features faults`. Never use a real server.
 """
+import argparse
 import json
 import os
 import subprocess
@@ -12,8 +13,12 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PROGRAM = os.path.abspath(sys.argv[1])
-PORTS = [int(p) for p in sys.argv[2:]] or [2202, 2203, 2204, 2205]
+parser = argparse.ArgumentParser()
+parser.add_argument("--copies", type=int, default=1, help="how many sets of machines share the work")
+parser.add_argument("program")
+parser.add_argument("ports", type=int, nargs="*", default=[2202, 2203, 2204, 2205])
+ARGS = parser.parse_args()
+PROGRAM = os.path.abspath(ARGS.program)
 CLASSICAL = ["curve25519-sha256", "ecdh-sha2-nistp256"]
 OPTIONS = [
     "-i", f"{HERE}/id_lab", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
@@ -32,8 +37,11 @@ failures = []
 
 
 class Machine:
-    def __init__(self, port):
-        self.port = port
+    def __init__(self, port, copy):
+        self.port = port + 100 * copy
+        # Each part starts and ends with a clean machine, so any machine can do any part.
+        parts = [self.confirming, self.other_files, self.deadlines, self.hanging, self.each_step]
+        self.parts = parts[copy::ARGS.copies]
 
     def command(self, *extra):
         return ["ssh", *OPTIONS, *extra, "-p", str(self.port), "lab@127.0.0.1"]
@@ -127,7 +135,7 @@ class Machine:
             time.sleep(0.2)
         raise RuntimeError("did not come back")
 
-    def test(self):
+    def prepare(self):
         with open(PROGRAM, "rb") as program:
             subprocess.run(self.command() + ["sudo tee /usr/local/bin/sshlift >/dev/null; sudo chmod 755 /usr/local/bin/sshlift"],
                            stdin=program, check=True)
@@ -144,7 +152,7 @@ class Machine:
         code, out = self.run("/usr/local/bin/sshlift fix")
         self.check("needs root", code == 1 and "sudo" in out, out)
 
-        # Confirming.
+    def confirming(self):
         control = f"/tmp/lab-{self.port}-{os.getpid()}"
         old = subprocess.Popen(self.command("-M", "-S", control) + ["sleep 100000"], stdin=subprocess.DEVNULL)
         # And a window that is still asking for a password during the change.
@@ -192,7 +200,7 @@ class Machine:
         self.check("undo later", code == 0, out)
         self.back_to_start("everything as before", 15)
 
-        # Nobody confirms.
+    def deadlines(self):
         code, out = self.fix()
         self.check("fix again", code == 0 and self.is_lifted(), out)
         self.back_to_start("undone at the deadline")
@@ -219,7 +227,8 @@ class Machine:
         self.check("damaged notes: undo by hand", code == 0, out)
         self.back_to_start("damaged notes: all undone", 15)
 
-        # Failing, dying and hanging at each step.
+    def each_step(self):
+        """Failing and dying at each step."""
         for place in ["armed", "written", "reloaded"]:
             self.fault(f"fail:{place}")
             code, out = self.fix()
@@ -228,6 +237,8 @@ class Machine:
             self.broken_fix(f"kill:{place}")
             self.fault("")
             self.back_to_start(f"killed when {place}: undone")
+
+    def hanging(self):
         self.broken_fix("hang:written", 10)
         self.check("crash halfway: never offered again", not self.crash())
         self.back_to_start("crash halfway: undone", 30)
@@ -250,7 +261,7 @@ class Machine:
         self.run(f"sudo {HOME}/sshlift undo")
         self.back_to_start("and can be undone", 15)
 
-        # Other people's files.
+    def other_files(self):
         self.lift()
         self.run(f"echo '# mine' | sudo tee -a {DROP_IN}")
         code, out = self.run(f"sudo {HOME}/sshlift undo")
@@ -281,22 +292,56 @@ class Machine:
         self.ok("sudo sshlift undo")
         self.back_to_start("and then undone", 15)
 
+        # The same edit, in a file that another Include line names.
+        extra = "/etc/ssh/extra.d/20-pending.conf"
+        self.ok("sudo cp -p /etc/ssh/sshd_config /root/kept; sudo mkdir /etc/ssh/extra.d;"
+                f" echo '# mine' | sudo tee {extra}; echo 'Include extra.d/*.conf' | sudo tee -a /etc/ssh/sshd_config;"
+                " sudo systemctl reload ssh")
+        time.sleep(2)
+        code, out = self.run("sudo sshlift fix --dry-run")
+        self.check("included file already read: allowed", code == 0 and "Dry run" in out, out)
+        self.ok(f"echo 'AllowUsers nobody' | sudo tee {extra}")
+        code, out = self.run("sudo sshlift fix", "-tt", say="yes\n")
+        self.check("unread edit in an included file: refused", code == 3 and extra in out, out)
+        self.check("unread edit in an included file: still not active", self.run("true")[0] == 0)
+        self.ok("sudo rm -r /etc/ssh/extra.d; sudo cp -p /root/kept /etc/ssh/sshd_config; sudo systemctl reload ssh")
+        time.sleep(2)
+
+        # sshd lists its IPv6 address also when IPv6 is off.
+        off = "for i in all default lo; do sudo sysctl -qw net.ipv6.conf.$i.disable_ipv6=%d; done; sudo systemctl restart ssh"
+        self.ok(off % 1)
+        time.sleep(2)
+        self.lift()
+        code, out = self.run("sudo sshlift undo")
+        self.check("IPv6 off: fixed and undone", code == 0 and self.offer() == CLASSICAL, out)
+        self.ok(off % 0)
+        time.sleep(2)
+
+        # What a fix that dies while writing leaves behind.
+        self.lift()
+        self.ok("sudo touch /etc/ssh/sshd_config.d/.00-sshlift.conf.new")
+        self.ok("sudo sshlift undo")
+        self.back_to_start("a half-written file is removed too", 15)
+
         self.run("sudo cp -p /etc/ssh/sshd_config /root/kept; sudo sed -i '1i KexAlgorithms "
                  + ",".join(CLASSICAL) + "' /etc/ssh/sshd_config; sudo systemctl reload ssh")
         time.sleep(2)
         code, out = self.run("sudo /usr/local/bin/sshlift fix", "-tt", say="yes\n")
         self.check("main file wins: refused", code == 3 and "line 1" in out, out)
-        self.run("sudo cp -p /root/kept /etc/ssh/sshd_config")
+        self.ok("sudo cp -p /root/kept /etc/ssh/sshd_config; sudo systemctl reload ssh")
         self.back_to_start("the end", 15)
 
     def guarded(self):
         try:
-            self.test()
+            self.prepare()
+            for part in self.parts:
+                part()
         except Exception as error:  # a broken machine must not hide the others
             self.check("the test itself", False, repr(error))
 
 
-threads = [threading.Thread(target=Machine(port).guarded) for port in PORTS]
+threads = [threading.Thread(target=Machine(port, copy).guarded)
+           for copy in range(ARGS.copies) for port in ARGS.ports]
 for thread in threads:
     thread.start()
 for thread in threads:

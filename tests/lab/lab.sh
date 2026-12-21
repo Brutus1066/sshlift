@@ -1,6 +1,8 @@
 #!/bin/sh
 # Throwaway virtual machines with real, older and newer OpenSSH servers.
-#   lab.sh fetch | up | down | wipe
+#   lab.sh fetch | up [COPIES] | down | wipe
+# With 2 copies there is a second set, on ports 100 higher, so that
+# `fix_test.py --copies 2` can share out its work. Each machine takes 768 MB.
 # Needs qemu-system-x86, qemu-utils, genisoimage and access to /dev/kvm.
 # Each server listens on 127.0.0.1 of the lab machine only, and the guests
 # cannot reach the network (QEMU "restrict").
@@ -20,7 +22,7 @@ debian13 2205 https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS deb
 
 each() {
     echo "$MACHINES" | while read -r name port sums image; do
-        [ -z "$name" ] || "$1" "$name" "$port" "$sums" "$image"
+        [ -z "$name" ] || "$1" "$name$2" "$((port + $3))" "$sums" "$image"
     done
 }
 
@@ -62,14 +64,21 @@ EOF
 }
 
 down() {
-    [ -f "run/$1.pid" ] && kill "$(cat "run/$1.pid")" 2>/dev/null && echo "$1 stopped"
-    rm -f "run/$1.pid" "run/$1.qcow2"
+    for pid in run/*.pid; do
+        [ -f "$pid" ] || continue
+        name="$(basename "$pid" .pid)"
+        kill "$(cat "$pid")" 2>/dev/null && echo "$name stopped"
+        rm -f "$pid" "run/$name.qcow2"
+    done
 }
 
 case "${1:-}" in
-    fetch) each fetch ;;
-    up) each up ;;
-    down) each down ;;
-    wipe) each down; rm -rf "$LAB" ;;
-    *) echo "usage: $0 fetch|up|down|wipe" >&2; exit 2 ;;
+    fetch) each fetch "" 0 ;;
+    up)
+        each up "" 0
+        for copy in $(seq 2 "${2:-1}"); do each up "-$copy" "$((copy * 100 - 100))"; done
+        ;;
+    down) down ;;
+    wipe) down; rm -rf "$LAB" ;;
+    *) echo "usage: $0 fetch|up [COPIES]|down|wipe" >&2; exit 2 ;;
 esac

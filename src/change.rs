@@ -48,7 +48,10 @@ struct State {
     before: Vec<String>,
     after: Vec<String>,
     minutes: u32,
-    /// Hundredths of a second since boot. Only later logins count.
+    /// When the deadline started. Hundredths of a second since boot, as below.
+    #[serde(default)]
+    armed_at: u64,
+    /// Only later logins count.
     reloaded_at: u64,
 }
 
@@ -131,9 +134,10 @@ pub fn fix(minutes: u32, dry_run: bool) -> Outcome<()> {
         before: found.before,
         after: list,
         minutes,
+        armed_at: 0,
         reloaded_at: 0,
     };
-    if let Err(error) = arm(&state) {
+    if let Err(error) = arm(&mut state) {
         // Nothing has been changed yet, so nothing has to be undone.
         state.phase = Phase::Undone;
         let _ = save(&state);
@@ -173,7 +177,7 @@ fn approved() -> bool {
 }
 
 /// Everything the undo needs, on disk and proven to work, before any change.
-fn arm(state: &State) -> Outcome<()> {
+fn arm(state: &mut State) -> Outcome<()> {
     let own = home("sshlift");
     let program = fs::read("/proc/self/exe").map_err(|e| failed("cannot read this program", e))?;
     server::replace(&own, &program, 0o700)?;
@@ -210,6 +214,7 @@ fn arm(state: &State) -> Outcome<()> {
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", BOOT])?;
     systemctl(&["restart", TIMER])?;
+    state.armed_at = server::uptime()?;
     is_armed()?;
     server::run("/usr/bin/sync", &[])?;
     fault("armed")
@@ -345,7 +350,7 @@ pub fn undo(by: By) -> Outcome<()> {
         return fs::remove_file(&notes).map_err(|e| failed("state.json", e));
     };
     if by == By::You && state.as_ref().is_some_and(|s| s.phase == Phase::Kept) {
-        server::no_unread_edits()?;
+        server::no_unread_edits(&server::settings()?)?;
     }
     undo_locked(state, by)
 }
@@ -387,6 +392,8 @@ fn take_back(state: Option<State>, by: By) -> Outcome<()> {
             )));
         }
     }
+    // Left behind if fix was stopped while writing.
+    let _ = fs::remove_file(server::beside(Path::new(DROP_IN)));
     fault("removed")?;
     settle(by)?;
     if let Some(mut state) = state {
@@ -477,7 +484,7 @@ pub fn status() -> Outcome<()> {
         }
         Phase::Waiting => {
             let left = (u64::from(state.minutes) * 60)
-                .saturating_sub(server::uptime()?.saturating_sub(state.reloaded_at) / 100);
+                .saturating_sub(server::uptime()?.saturating_sub(state.armed_at) / 100);
             say!("A change is in use and will be undone in about {left} seconds.");
             say!(
                 "To keep it, log in again from another computer and run: sudo {HOME}/sshlift keep"
@@ -557,7 +564,11 @@ fn lock(by: By) -> Outcome<File> {
                         .rewind()
                         .and_then(|()| file.read_to_string(&mut holder));
                     if let Ok(pid) = holder.trim().parse::<u32>() {
-                        let _ = server::run("/usr/bin/kill", &["-KILL", &pid.to_string()]);
+                        // The shell's own, since small systems have no kill program.
+                        let _ = server::run(
+                            "/bin/sh",
+                            &["-c", "kill -KILL \"$1\"", "sh", &pid.to_string()],
+                        );
                     }
                 }
             }

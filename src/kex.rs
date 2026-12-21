@@ -55,7 +55,11 @@ pub fn openssh_version(banner: &str) -> Option<(u32, u32)> {
 /// versions and defaults, so this is a lead to follow and not a diagnosis.
 pub fn advice(banner: &str) -> &'static str {
     match openssh_version(banner) {
-        Some(version) if version >= (9, 0) => {
+        Some(_) if banner.contains("OpenSSH_for_Windows") => {
+            "This is OpenSSH for Windows, which sshlift fix cannot change. Update it, and look for \
+             KexAlgorithms in %ProgramData%\\ssh\\sshd_config."
+        }
+        Some(version) if version >= (8, 9) => {
             "This version offers it by default, so a setting on the server has probably turned it \
              off. To see what would turn it on, run there: sudo sshlift fix --dry-run"
         }
@@ -100,6 +104,24 @@ mod tests {
         assert_eq!(negotiate(&pq_first, &server), Some("mlkem768x25519-sha256"));
         assert_eq!(negotiate(&old_first, &server), Some("curve25519-sha256"));
         assert_eq!(negotiate(&list("x"), &server), None);
+    }
+
+    #[test]
+    fn advice_fits_the_server() {
+        let says = |banner: &str, words: &str| {
+            assert!(
+                advice(banner).contains(words),
+                "{banner}: {}",
+                advice(banner)
+            );
+        };
+        // Ubuntu 22.04 offers it unless a setting says otherwise.
+        says("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3", "offers it by default");
+        says("SSH-2.0-OpenSSH_8.7", "can usually do it");
+        says("SSH-2.0-OpenSSH_8.2p1", "too old");
+        says("SSH-2.0-OpenSSH_for_Windows_9.5", "sshd_config");
+        assert!(!advice("SSH-2.0-OpenSSH_for_Windows_9.5").contains("sudo"));
+        says("SSH-2.0-dropbear_2022.83", "not OpenSSH");
     }
 
     #[test]

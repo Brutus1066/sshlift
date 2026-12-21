@@ -2,6 +2,7 @@
 //! usage, 3 a server could not be checked or is not one `fix` can change, 4 a
 //! server is not protected, 5 somebody has to look at it.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -154,11 +155,13 @@ fn check(args: &CheckArgs) -> io::Result<u8> {
     let mut targets = Vec::new();
     for name in &names {
         match target::resolve(name, use_ssh) {
-            Ok(target) => targets.push(target),
-            Err(why) => {
+            Ok(target) => targets.push(Ok(target)),
+            Err(why) if args.servers.contains(name) => {
                 eprintln!("error: {why}");
                 return Ok(2);
             }
+            // One odd name in the settings must not hide all the others.
+            Err(why) => targets.push(Err(Report::failed(&Target::plain(name, name), why))),
         }
     }
     let reports = visit(&targets, Duration::from_secs(args.timeout));
@@ -175,32 +178,41 @@ fn check(args: &CheckArgs) -> io::Result<u8> {
     Ok(exit_code(&reports))
 }
 
-fn visit(targets: &[Target], timeout: Duration) -> Vec<Report> {
-    let one = |target: &Target| {
-        if let Some(via) = target.via {
-            let why = format!("Reached through {via}. Run sshlift from a machine next to it.");
-            return Report::failed(target, why);
+/// Visits each server once, however many names lead to it.
+fn visit(targets: &[Result<Target, Report>], timeout: Duration) -> Vec<Report> {
+    let mut places: Vec<(&str, u16)> = Vec::new();
+    for target in targets.iter().flatten().filter(|t| t.via.is_none()) {
+        if !places.contains(&(&target.host, target.port)) {
+            places.push((&target.host, target.port));
         }
-        match probe::probe(&target.host, target.port, timeout) {
-            Ok(offer) => Report::from_offer(target, &offer),
-            Err(why) => Report::failed(target, why),
-        }
-    };
-    let mut reports = Vec::new();
-    for group in targets.chunks(AT_ONCE) {
+    }
+    let mut offers = HashMap::new();
+    for group in places.chunks(AT_ONCE) {
         std::thread::scope(|scope| {
-            let running: Vec<_> = group.iter().map(|t| scope.spawn(move || one(t))).collect();
-            for (thread, target) in running.into_iter().zip(group) {
-                let report = thread.join();
-                reports.push(
-                    report.unwrap_or_else(|_| {
-                        Report::failed(target, "the check itself failed".into())
-                    }),
+            let one = |(host, port)| scope.spawn(move || probe::probe(host, port, timeout));
+            let running: Vec<_> = group.iter().copied().map(one).collect();
+            for (thread, place) in running.into_iter().zip(group) {
+                let offer = thread.join();
+                offers.insert(
+                    *place,
+                    offer.unwrap_or_else(|_| Err("the check itself failed".into())),
                 );
             }
         });
     }
-    reports
+    let report = |target: &Target| match (target.via, offers.get(&(&*target.host, target.port))) {
+        (Some(via), _) => Report::failed(
+            target,
+            format!("Reached through {via}. Run sshlift from a machine next to it."),
+        ),
+        (None, Some(Ok(offer))) => Report::from_offer(target, offer),
+        (None, Some(Err(why))) => Report::failed(target, why.clone()),
+        (None, None) => Report::failed(target, "the check itself failed".into()),
+    };
+    targets
+        .iter()
+        .map(|target| target.as_ref().map_or_else(Report::clone, report))
+        .collect()
 }
 
 fn show_demo() -> io::Result<u8> {

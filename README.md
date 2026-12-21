@@ -79,7 +79,7 @@ How it works:
 - The change is one new file, `/etc/ssh/sshd_config.d/00-sshlift.conf`. It keeps the key exchanges your server already allowed and puts the post-quantum ones in front. No existing file is edited, and nothing about logins, users or keys changes.
 - The undo is armed before the change is made: a systemd timer for the deadline, and a service that runs at boot before SSH starts. Neither needs SSH, the network, or `sshlift fix` to still be running.
 - Only a new connection from another computer can confirm. The window you already had open proves nothing.
-- It refuses when anything is unusual, such as SSH settings that somebody edited but never loaded, custom `sshd` options, a setting that would overrule the new file, or files that others can write to.
+- It refuses when anything is unusual, such as SSH settings that somebody edited but never loaded (in any file that sshd includes), custom `sshd` options, a setting that would overrule the new file, or files that others can write to.
 
 `sudo sshlift status` shows where things stand, and `sudo sshlift undo` takes the change back at any time.
 
@@ -113,7 +113,7 @@ Check only servers you run or are allowed to check. Each visit appears in the se
 
 Real OpenSSH servers, each compared with what `ssh -vv` reported for the same server: Ubuntu 20.04 (8.2), 22.04 (8.9), 24.04 (9.6), Debian 12 (9.2) and Debian 13 (10.0).
 
-`fix` was tested on Ubuntu 22.04, 24.04, Debian 12 and 13 in virtual machines, by killing it at each step, hanging it, stopping SSH and cutting the power halfway, while waiting and after confirming. The script is [tests/lab/fix_test.py](tests/lab/fix_test.py).
+`fix` was tested on Ubuntu 22.04, 24.04, Debian 12 and 13 in virtual machines, by killing it at each step, hanging it, stopping SSH and cutting the power halfway, while waiting and after confirming, and with IPv6 switched off. The script is [tests/lab/fix_test.py](tests/lab/fix_test.py).
 
 ## Licence
 

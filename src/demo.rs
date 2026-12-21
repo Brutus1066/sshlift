@@ -23,13 +23,8 @@ pub fn reports() -> Vec<Report> {
     .into_iter()
     .map(|(name, banner, kex)| {
         let list = |text: &str| text.split(',').map(String::from).collect::<Vec<_>>();
-        let target = Target {
-            name: name.into(),
-            host: name.into(),
-            port: 22,
-            client_kex: list(modern),
-            via: None,
-        };
+        let mut target = Target::plain(name, name);
+        target.client_kex = list(modern);
         let offer = Offer {
             banner: banner.into(),
             kex: list(kex),

@@ -89,6 +89,42 @@ fn json_and_the_worst_result_wins() {
     assert_eq!(value["servers"][1]["status"], "unknown");
 }
 
+/// A home folder with these SSH settings, for `--mine`.
+fn run_mine(tag: &str, config: &str) -> Output {
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(tag);
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/config"), config).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_sshlift"))
+        .args(["check", "--mine", "--json", "--timeout", "5"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn an_odd_name_in_the_settings_does_not_hide_the_others() {
+    let good = server(greeting("mlkem768x25519-sha256"));
+    // The Match line keeps ssh out of it: it reads the real home folder.
+    let config = format!("Host work/web {good}\nMatch exec \"true\"\n");
+    let output = run_mine("odd", &config);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["servers"][0]["name"], "work/web");
+    assert_eq!(value["servers"][0]["status"], "unknown");
+    assert_eq!(value["servers"][1]["status"], "protected");
+}
+
+#[test]
+fn one_visit_for_two_names_of_a_server() {
+    // The stand-in answers one visitor only, so a second visit would fail.
+    let good = server(greeting("mlkem768x25519-sha256"));
+    let output = run(&["check", &good, &format!("me@{good}"), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["servers"].as_array().unwrap().len(), 2);
+}
+
 #[test]
 fn bad_input_is_refused() {
     for args in [
