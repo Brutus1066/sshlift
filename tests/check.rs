@@ -54,6 +54,8 @@ fn run(args: &[&str]) -> Output {
         // The developer's own SSH settings must not change the results.
         .env("HOME", env!("CARGO_TARGET_TMPDIR"))
         .env("USERPROFILE", env!("CARGO_TARGET_TMPDIR"))
+        // Nor may their ssh: an old one would not use what the stand-in offers.
+        .env("PATH", "")
         .output()
         .unwrap()
 }
