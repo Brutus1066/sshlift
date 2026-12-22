@@ -2,6 +2,8 @@
 //! means. Names are matched exactly: a name that merely looks post-quantum
 //! counts for nothing until it has been reviewed and added here.
 
+use crate::probe::Offer;
+
 /// Hybrids of a post-quantum method and a classical one, so that both would
 /// have to be broken. OpenSSH's own two first, then RFC 10042's NIST curves.
 pub const HYBRIDS: [&str; 5] = [
@@ -10,6 +12,13 @@ pub const HYBRIDS: [&str; 5] = [
     "sntrup761x25519-sha512@openssh.com",
     "mlkem768nistp256-sha256",
     "mlkem1024nistp384-sha384",
+];
+
+/// Key exchanges that still rest on SHA-1.
+const SHA1: [&str; 3] = [
+    "diffie-hellman-group1-sha1",
+    "diffie-hellman-group14-sha1",
+    "diffie-hellman-group-exchange-sha1",
 ];
 
 /// Host key types that resist forgery by a quantum computer (OpenSSH 10.6).
@@ -32,6 +41,38 @@ pub fn has_pq_signature(host_keys: &[String]) -> bool {
     host_keys
         .iter()
         .any(|k| PQ_SIGNATURES.contains(&k.as_str()))
+}
+
+/// Weak spots in the same offer that have nothing to do with quantum computers.
+/// They are worth knowing and do not change the result.
+pub fn weaknesses(offer: &Offer) -> Vec<String> {
+    let mut found = Vec::new();
+    let old: Vec<&str> = offer.kex.iter().map(String::as_str).collect();
+    let old: Vec<&str> = old.into_iter().filter(|name| SHA1.contains(name)).collect();
+    if !old.is_empty() {
+        found.push(format!(
+            "Also allows old key exchanges that use SHA-1: {}",
+            old.join(", ")
+        ));
+    }
+    // As terrapin-attack.com puts it: a cipher it works on, and no strict mode.
+    let has = |list: &[String], end: &str| list.iter().any(|name| name.ends_with(end));
+    let open = has(&offer.ciphers, "chacha20-poly1305@openssh.com")
+        || (has(&offer.ciphers, "-cbc") && has(&offer.macs, "-etm@openssh.com"));
+    let strict = offer
+        .kex
+        .iter()
+        .any(|k| k == "kex-strict-s-v00@openssh.com");
+    if open && !strict {
+        found.push("Open to the Terrapin attack (CVE-2023-48795). Update the SSH server.".into());
+    }
+    found
+}
+
+/// The best hybrid that both sides know, whatever they prefer.
+pub fn in_common<'a>(client: &'a [String], server: &[String]) -> Option<&'a str> {
+    let mut both = client.iter().filter(|name| server.contains(name));
+    both.find(|name| is_hybrid(name)).map(String::as_str)
 }
 
 /// SSH uses the first method in the client's list that the server also has.
@@ -122,6 +163,34 @@ mod tests {
         says("SSH-2.0-OpenSSH_for_Windows_9.5", "sshd_config");
         assert!(!advice("SSH-2.0-OpenSSH_for_Windows_9.5").contains("sudo"));
         says("SSH-2.0-dropbear_2022.83", "not OpenSSH");
+    }
+
+    #[test]
+    fn weak_spots() {
+        let offer = |kex: &str, ciphers: &str, macs: &str| Offer {
+            banner: String::new(),
+            kex: list(kex),
+            host_keys: Vec::new(),
+            ciphers: list(ciphers),
+            macs: list(macs),
+        };
+        let chacha = "aes128-ctr,chacha20-poly1305@openssh.com";
+        let strict = "curve25519-sha256,kex-strict-s-v00@openssh.com";
+        let etm = "hmac-sha2-256-etm@openssh.com";
+        for (kex, ciphers, macs, count) in [
+            (strict, chacha, etm, 0),
+            ("curve25519-sha256", chacha, "hmac-sha2-256", 1),
+            ("curve25519-sha256", "aes128-cbc", etm, 1),
+            ("curve25519-sha256", "aes128-cbc", "hmac-sha2-256", 0),
+            ("curve25519-sha256", "aes128-ctr", etm, 0),
+            // The client's marker in a server's list means nothing.
+            ("kex-strict-c-v00@openssh.com", chacha, etm, 1),
+            ("diffie-hellman-group14-sha1", chacha, etm, 2),
+            ("diffie-hellman-group14-sha256", "aes128-ctr", etm, 0),
+        ] {
+            let found = weaknesses(&offer(kex, ciphers, macs));
+            assert_eq!(found.len(), count, "{kex} {ciphers} {macs}: {found:?}");
+        }
     }
 
     #[test]

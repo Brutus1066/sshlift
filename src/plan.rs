@@ -90,6 +90,18 @@ pub fn drop_in_wins(main: &str) -> Result<(), String> {
     ))
 }
 
+/// The first line that could set the list, in a file that is read before ours.
+pub fn could_win(text: &str) -> Option<usize> {
+    let first = |line: &str| {
+        let line = line.trim().trim_start_matches('"');
+        let end = line.find(|c: char| !c.is_ascii_alphanumeric());
+        line[..end.unwrap_or(line.len())].to_ascii_lowercase()
+    };
+    let mut lines = text.lines();
+    let at = lines.position(|line| ["kexalgorithms", "include"].contains(&first(line).as_str()));
+    at.map(|index| index + 1)
+}
+
 /// One value from `sshd -T`, which prints a lowercase key and a value.
 pub fn setting<'a>(dump: &'a str, key: &str) -> Option<&'a str> {
     dump.lines()
@@ -277,6 +289,19 @@ mod tests {
             "Include /etc/ssh/sshd_config.d/*.conf.old\n".into(),
         ] {
             assert!(drop_in_wins(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_file_before_ours_that_sets_the_list() {
+        for (text, line) in [
+            ("Port 22\n# KexAlgorithms x\n", None),
+            ("Port 22\n KEXalgorithms=x\n", Some(2)),
+            ("\"KexAlgorithms\" x\n", Some(1)),
+            ("\nInclude x\n", Some(2)),
+            ("KexAlgorithmsX x\n", None),
+        ] {
+            assert_eq!(could_win(text), line, "{text}");
         }
     }
 

@@ -1,10 +1,11 @@
-//! Command line. Exit codes: 0 every server is protected, 1 failure, 2 invalid
-//! usage, 3 a server could not be checked or is not one `fix` can change, 4 a
-//! server is not protected, 5 somebody has to look at it.
+//! Command line. Exit codes: 0 nothing to do, 1 a server is not protected or
+//! somebody has to look at it, 2 something could not be checked or done.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, ExitCode};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
@@ -60,17 +61,21 @@ enum Action {
 #[derive(Args)]
 struct CheckArgs {
     /// host, user@host, host:port or a name from your SSH settings
-    #[arg(value_name = "SERVER", required_unless_present = "mine")]
+    #[arg(value_name = "SERVER", required_unless_present_any = ["mine", "from"])]
     servers: Vec<String>,
     /// Also check every server named in your SSH settings
     #[arg(long)]
     mine: bool,
+    /// Also check the servers in this file, one on each line (- for standard input)
+    #[arg(long, value_name = "FILE")]
+    from: Option<String>,
     /// Seconds to wait for each server
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=120))]
     timeout: u64,
     /// List every key exchange each server offers
     #[arg(long, short)]
     verbose: bool,
+    /// Machine-readable output
     #[arg(long)]
     json: bool,
 }
@@ -88,7 +93,7 @@ fn main() -> ExitCode {
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
-            ExitCode::from(1)
+            ExitCode::from(2)
         }
     }
 }
@@ -108,9 +113,9 @@ fn on_this_server(action: &Action) -> u8 {
     let Err(stop) = result else { return 0 };
     // Not eprintln, which would panic if the window is gone.
     let (code, word) = match &stop {
-        Stop::Blocked(_) => (3, "not possible here"),
-        Stop::Failed(_) => (1, "error"),
-        Stop::NeedsYou(_) => (5, "NEEDS YOU"),
+        Stop::Blocked(_) => (2, "not possible here"),
+        Stop::Failed(_) => (2, "error"),
+        Stop::NeedsYou(_) => (1, "NEEDS YOU"),
     };
     let _ = writeln!(io::stderr(), "{word}: {}", stop.text());
     code
@@ -119,7 +124,7 @@ fn on_this_server(action: &Action) -> u8 {
 #[cfg(not(target_os = "linux"))]
 fn on_this_server(_: &Action) -> u8 {
     eprintln!("not possible here: run this on the Linux server itself");
-    3
+    2
 }
 
 fn check(args: &CheckArgs) -> io::Result<u8> {
@@ -127,23 +132,37 @@ fn check(args: &CheckArgs) -> io::Result<u8> {
         .map(|path| target::read_config(&path))
         .unwrap_or_default();
     let mut names = args.servers.clone();
-    if args.mine {
-        for host in &config.hosts {
-            if !names.contains(host) {
-                names.push(host.clone());
+    let mut more = Vec::new();
+    if let Some(file) = &args.from {
+        match read_from(file) {
+            Ok(text) => more = target::read_list(&text),
+            Err(error) => {
+                eprintln!("error: {file}: {error}");
+                return Ok(2);
             }
         }
     }
+    if args.mine {
+        more.extend(config.hosts.iter().cloned());
+    }
+    for name in more {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
     if names.is_empty() {
-        eprintln!("error: your SSH settings name no servers; give one instead");
+        eprintln!("error: no servers are named there; give one instead");
         return Ok(2);
     }
 
     // `ssh -G` runs any `Match exec` commands, which a check should not do.
-    let mut use_ssh = !config.runs_commands;
+    let everybodys = target::system_config()
+        .map(|path| target::read_config(&path))
+        .unwrap_or_default();
+    let mut use_ssh = !config.runs_commands && !everybodys.runs_commands;
     if !use_ssh {
         eprintln!(
-            "note: your SSH settings run commands, so they are not read through ssh. \
+            "note: your SSH settings may run commands, so they are not read through ssh. \
              Give real host names."
         );
     }
@@ -152,25 +171,21 @@ fn check(args: &CheckArgs) -> io::Result<u8> {
         use_ssh = false;
     }
 
-    let mut targets = Vec::new();
-    for name in &names {
-        match target::resolve(name, use_ssh) {
-            Ok(target) => targets.push(Ok(target)),
-            Err(why) if args.servers.contains(name) => {
-                eprintln!("error: {why}");
-                return Ok(2);
-            }
-            // One odd name in the settings must not hide all the others.
-            Err(why) => targets.push(Err(Report::failed(&Target::plain(name, name), why))),
+    for name in &args.servers {
+        if let Err(why) = target::parse(name) {
+            eprintln!("error: {why}");
+            return Ok(2);
         }
     }
-    let reports = visit(&targets, Duration::from_secs(args.timeout));
+    // One odd name in a list must not hide all the others.
+    let targets = at_once(&names, |name| target::resolve(name, use_ssh));
+    let reports = visit(&names, &targets, Duration::from_secs(args.timeout));
     let mut out = io::stdout().lock();
     if args.json {
         writeln!(
             out,
             "{}",
-            json!({ "schema_version": 1, "servers": reports })
+            json!({ "schema_version": 2, "servers": reports })
         )?;
     } else {
         report::print(&reports, args.verbose, &mut out)?;
@@ -178,28 +193,51 @@ fn check(args: &CheckArgs) -> io::Result<u8> {
     Ok(exit_code(&reports))
 }
 
+fn read_from(file: &str) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    match file {
+        "-" => io::stdin().read_to_end(&mut bytes)?,
+        _ => std::fs::File::open(file)?.read_to_end(&mut bytes)?,
+    };
+    // As PowerShell 5 writes with >.
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        return Err(io::Error::other("this is UTF-16; save it as UTF-8"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Does one thing to every item, several at a time, and keeps their order.
+fn at_once<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..AT_ONCE.min(items.len()) {
+            scope.spawn(|| {
+                while let Some((index, item)) = {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    items.get(index).map(|item| (index, item))
+                } {
+                    let result = work(item);
+                    done.lock().unwrap().push((index, result));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Visits each server once, however many names lead to it.
-fn visit(targets: &[Result<Target, Report>], timeout: Duration) -> Vec<Report> {
+fn visit(names: &[String], targets: &[Result<Target, String>], timeout: Duration) -> Vec<Report> {
     let mut places: Vec<(&str, u16)> = Vec::new();
     for target in targets.iter().flatten().filter(|t| t.via.is_none()) {
         if !places.contains(&(&target.host, target.port)) {
             places.push((&target.host, target.port));
         }
     }
-    let mut offers = HashMap::new();
-    for group in places.chunks(AT_ONCE) {
-        std::thread::scope(|scope| {
-            let one = |(host, port)| scope.spawn(move || probe::probe(host, port, timeout));
-            let running: Vec<_> = group.iter().copied().map(one).collect();
-            for (thread, place) in running.into_iter().zip(group) {
-                let offer = thread.join();
-                offers.insert(
-                    *place,
-                    offer.unwrap_or_else(|_| Err("the check itself failed".into())),
-                );
-            }
-        });
-    }
+    let found = at_once(&places, |(host, port)| probe::probe(host, *port, timeout));
+    let offers: HashMap<_, _> = places.into_iter().zip(found).collect();
     let report = |target: &Target| match (target.via, offers.get(&(&*target.host, target.port))) {
         (Some(via), _) => Report::failed(
             target,
@@ -209,10 +247,12 @@ fn visit(targets: &[Result<Target, Report>], timeout: Duration) -> Vec<Report> {
         (None, Some(Err(why))) => Report::failed(target, why.clone()),
         (None, None) => Report::failed(target, "the check itself failed".into()),
     };
-    targets
-        .iter()
-        .map(|target| target.as_ref().map_or_else(Report::clone, report))
-        .collect()
+    let both = names.iter().zip(targets);
+    both.map(|(name, target)| match target {
+        Ok(target) => report(target),
+        Err(why) => Report::failed(&Target::plain(name, name), why.clone()),
+    })
+    .collect()
 }
 
 fn show_demo() -> io::Result<u8> {
@@ -225,8 +265,8 @@ fn show_demo() -> io::Result<u8> {
 fn exit_code(reports: &[Report]) -> u8 {
     // The worst one counts.
     match reports.iter().map(|r| r.status).min() {
-        Some(Status::NotProtected) => 4,
-        Some(Status::Unknown) => 3,
+        Some(Status::NotProtected | Status::ServerOnly) => 1,
+        Some(Status::Unknown) => 2,
         _ => 0,
     }
 }

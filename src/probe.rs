@@ -20,6 +20,9 @@ pub struct Offer {
     pub banner: String,
     pub kex: Vec<String>,
     pub host_keys: Vec<String>,
+    /// Both directions together.
+    pub ciphers: Vec<String>,
+    pub macs: Vec<String>,
 }
 
 /// Connects, reads the offer and hangs up. `timeout` covers the whole visit.
@@ -119,16 +122,22 @@ pub fn read_offer(from: &mut impl Read) -> io::Result<Offer> {
     }
     // A random cookie, then the lists.
     payload = rest.get(16..).ok_or_else(cut)?;
-    let kex = name_list(&mut payload).ok_or_else(cut)?;
-    let host_keys = name_list(&mut payload).ok_or_else(cut)?;
+    let mut next = || name_list(&mut payload).ok_or_else(cut);
+    let (kex, host_keys) = (next()?, next()?);
+    // One list for each direction.
+    let ciphers = [next()?, next()?].concat();
+    let macs = [next()?, next()?].concat();
     Ok(Offer {
         banner,
         kex,
         host_keys,
+        ciphers,
+        macs,
     })
 }
 
 fn version_line(from: &mut impl Read) -> io::Result<String> {
+    let mut turned_away = false;
     for number in 0..MAX_LINES {
         let mut line = Vec::new();
         loop {
@@ -138,6 +147,10 @@ fn version_line(from: &mut impl Read) -> io::Result<String> {
                 // Something else answered and left, such as a web server.
                 let spoke = number > 0 || !line.is_empty();
                 match error.kind() {
+                    io::ErrorKind::UnexpectedEof if turned_away => bad(
+                        "the server is turning visitors away for now, because it had too many. \
+                         Try again later",
+                    ),
                     io::ErrorKind::UnexpectedEof if spoke => bad("this is not an SSH server"),
                     _ => error,
                 }
@@ -151,6 +164,9 @@ fn version_line(from: &mut impl Read) -> io::Result<String> {
         if line.starts_with(b"SSH-") {
             return Ok(printable(&line, 255));
         }
+        // What OpenSSH says instead of its version when it is busy or cross.
+        turned_away |= line.starts_with(b"Exceeded MaxStartups")
+            || line.starts_with(b"Not allowed at this time");
     }
     Err(bad("this is not an SSH server"))
 }
@@ -211,6 +227,8 @@ pub(crate) mod tests {
         assert_eq!(offer.banner, "SSH-2.0-OpenSSH_10.0");
         assert_eq!(offer.kex, ["a", "b"]);
         assert_eq!(offer.host_keys, ["ssh-ed25519"]);
+        assert_eq!(offer.ciphers, ["aes", "aes"]);
+        assert_eq!(offer.macs, ["mac", "mac"]);
     }
 
     #[test]
@@ -225,6 +243,14 @@ pub(crate) mod tests {
         let answer = b"HTTP/1.1 400 Bad Request\r\n\r\n<html>";
         let error = read_offer(&mut answer.as_slice()).unwrap_err();
         assert_eq!(error.to_string(), "this is not an SSH server");
+    }
+
+    #[test]
+    fn a_busy_server_is_not_called_something_else() {
+        for answer in ["Exceeded MaxStartups\r\n", "Not allowed at this time\r\n"] {
+            let error = read_offer(&mut answer.as_bytes()).unwrap_err();
+            assert!(error.to_string().contains("turning visitors away"));
+        }
     }
 
     #[test]

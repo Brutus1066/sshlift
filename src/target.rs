@@ -1,8 +1,10 @@
 //! Turns what you type into a host and port, using your own `ssh` so that
 //! names from your SSH settings work the same way they do there.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use crate::plan;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -126,24 +128,46 @@ pub fn user_config() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".ssh").join("config"))
 }
 
+/// The settings for everybody on this computer, which ssh reads as well.
+pub fn system_config() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let data = std::env::var_os("ProgramData")?;
+        return Some(PathBuf::from(data).join("ssh").join("ssh_config"));
+    }
+    Some("/etc/ssh/ssh_config".into())
+}
+
 /// The host names written out in your SSH settings (patterns such as `*` are
 /// not servers), and whether any of it runs a command to decide things.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub hosts: Vec<String>,
+    /// Also set when some of it cannot be read here, because then nobody knows.
     pub runs_commands: bool,
 }
 
+/// Follows `Include` the way ssh does: a relative path starts in the folder of
+/// the first file, also when an included file names it.
 pub fn read_config(path: &Path) -> Config {
     let mut config = Config::default();
-    read_into(path, 0, &mut config);
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let mut seen = Vec::new();
+    read_into(path, folder, &mut seen, &mut config);
     config
 }
 
-fn read_into(path: &Path, depth: u8, config: &mut Config) {
+fn read_into(path: &Path, folder: &Path, seen: &mut Vec<PathBuf>, config: &mut Config) {
     // Includes may loop.
-    let Ok(text) = std::fs::read_to_string(path) else {
+    if seen.iter().any(|p| p == path) {
         return;
+    }
+    seen.push(path.into());
+    let text = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(error) => {
+            config.runs_commands |= error.kind() != std::io::ErrorKind::NotFound;
+            return;
+        }
     };
     for line in text.lines() {
         let line = line.trim();
@@ -152,21 +176,25 @@ fn read_into(path: &Path, depth: u8, config: &mut Config) {
             continue;
         };
         let value = value.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-        let words = value.split_whitespace().map(|w| w.trim_matches('"'));
-        match key.to_ascii_lowercase().as_str() {
+        match key.trim_matches('"').to_ascii_lowercase().as_str() {
             "host" => {
-                for word in words {
+                for word in words(value) {
                     let is_pattern = word.contains(['*', '?', '!']);
-                    if !is_pattern && !config.hosts.iter().any(|h| h == word) {
-                        config.hosts.push(word.into());
+                    if !is_pattern && !config.hosts.contains(&word) {
+                        config.hosts.push(word);
                     }
                 }
             }
             "match" if value.to_ascii_lowercase().contains("exec") => config.runs_commands = true,
-            "include" if depth < 4 => {
-                for word in words {
-                    for file in included(path, word) {
-                        read_into(&file, depth + 1, config);
+            "include" => {
+                for word in words(value) {
+                    match included(folder, &word) {
+                        Some(files) => {
+                            for file in files {
+                                read_into(&file, folder, seen, config);
+                            }
+                        }
+                        None => config.runs_commands = true,
                     }
                 }
             }
@@ -175,33 +203,69 @@ fn read_into(path: &Path, depth: u8, config: &mut Config) {
     }
 }
 
-/// Relative paths are inside the settings folder. `*` is allowed in the file
-/// name only, which is how it is normally written.
-fn included(from: &Path, pattern: &str) -> Vec<PathBuf> {
-    let Some(folder) = from.parent() else {
-        return Vec::new();
-    };
+/// Splits at spaces, but not inside quotes. A comment ends the line.
+fn words(value: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (index, part) in value.split('"').enumerate() {
+        if index % 2 == 1 {
+            found.push(part.to_string());
+            continue;
+        }
+        for word in part.split_whitespace() {
+            if word.starts_with('#') {
+                return found;
+            }
+            found.push(word.into());
+        }
+    }
+    found
+}
+
+/// The files that a name with `*` and `?` stands for, in any part of it.
+/// `None` when it is written in a way that is not understood here.
+fn included(folder: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
+    // Sets of characters, variables, and the folders of other people.
     let path = match pattern.strip_prefix("~/") {
         Some(rest) => folder.parent().unwrap_or(folder).join(rest),
+        None if pattern.starts_with('~') => return None,
         None => folder.join(pattern),
     };
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let Some((start, end)) = name.split_once('*') else {
-        return vec![path];
-    };
-    let Some(entries) = path.parent().and_then(|p| std::fs::read_dir(p).ok()) else {
-        return Vec::new();
-    };
-    let mut found: Vec<_> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            name.len() >= start.len() + end.len() && name.starts_with(start) && name.ends_with(end)
-        })
-        .collect();
-    found.sort();
-    found
+    if pattern.contains(['[', '$', '%', '{']) {
+        return None;
+    }
+    let mut found = vec![PathBuf::new()];
+    for part in path.components() {
+        let name = part.as_os_str().to_string_lossy();
+        if !name.contains(['*', '?']) || matches!(part, Component::Prefix(_)) {
+            for path in &mut found {
+                path.push(part);
+            }
+            continue;
+        }
+        let mut next = Vec::new();
+        for folder in found {
+            // As in ssh, a folder that is not there has no files.
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                if plan::fits(&name, &entry.file_name().to_string_lossy()) {
+                    next.push(entry.path());
+                }
+            }
+        }
+        next.sort();
+        found = next;
+    }
+    found.retain(|path| !path.is_dir());
+    Some(found)
+}
+
+/// Server names from a list: one on each line, `#` starts a comment.
+pub fn read_list(text: &str) -> Vec<String> {
+    let text = text.trim_start_matches('\u{feff}');
+    let lines = text.lines().map(|line| {
+        let line = line.split('#').next().unwrap_or("");
+        line.trim().to_string()
+    });
+    lines.filter(|line| !line.is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -253,23 +317,69 @@ mod tests {
         assert_eq!(target.via, Some("a jump host"));
     }
 
+    /// A `.ssh` folder with these files, read from its `config`.
+    fn config_of(tag: &str, files: &[(&str, &[u8])]) -> Config {
+        let home = std::env::temp_dir().join(format!("sshlift-{tag}-{}", std::process::id()));
+        for (name, text) in files {
+            let path = home.join(".ssh").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let config = read_config(&home.join(".ssh/config"));
+        std::fs::remove_dir_all(&home).unwrap();
+        config
+    }
+
     #[test]
     fn hosts_in_the_settings_file() {
-        let folder = std::env::temp_dir().join(format!("sshlift-config-{}", std::process::id()));
-        std::fs::create_dir_all(folder.join("more")).unwrap();
-        std::fs::write(
-            folder.join("config"),
-            "# Host no\nInclude more/*.conf config\nHost web db *.lan !x\n  HostName 1.2.3.4\nHost=\"nas\"\nHost *\n",
-        )
-        .unwrap();
-        std::fs::write(
-            folder.join("more/a.conf"),
-            "host jump\nMatch exec \"true\"\n",
-        )
-        .unwrap();
-        let config = read_config(&folder.join("config"));
-        std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(config.hosts, ["jump", "web", "db", "nas"]);
+        let config = config_of(
+            "hosts",
+            &[
+                (
+                    "config",
+                    b"# Host no\nInclude more/*.conf config\nHost web db *.lan !x # old\n\
+                      \x20 HostName 1.2.3.4\nHost=\"nas\"\nHost *\n",
+                ),
+                ("more/a.conf", b"host jump\nInclude b.conf\n"),
+                // Relative to .ssh, and not to the file that names it.
+                ("b.conf", b"Host right\n"),
+                ("more/b.txt", b"Host wrong\n"),
+            ],
+        );
+        assert_eq!(config.hosts, ["jump", "right", "web", "db", "nas"]);
+        assert!(!config.runs_commands);
+    }
+
+    #[test]
+    fn commands_are_found_wherever_they_hide() {
+        let exec: &[u8] = b"Match exec \"true\"\n";
+        for (tag, include, file) in [
+            ("star", "Include work/*/config", "work/one/config"),
+            ("question", "Include conf?", "conf1"),
+            ("quotes", "Include \"my files/a\"", "my files/a"),
+            ("home", "Include ~/.ssh/x", "x"),
+        ] {
+            let config = config_of(tag, &[("config", include.as_bytes()), (file, exec)]);
+            assert!(config.runs_commands, "{include}");
+        }
+        // Not UTF-8, which ssh does not mind.
+        let config = config_of("bytes", &[("config", b"# caf\xe9\nMatch exec true\n")]);
         assert!(config.runs_commands);
+        // Nobody knows what these are, so it must not be called safe.
+        for (tag, include) in [("set", "Include conf[12]"), ("var", "Include ${HOME}/x")] {
+            assert!(
+                config_of(tag, &[("config", include.as_bytes())]).runs_commands,
+                "{include}"
+            );
+        }
+        assert!(!config_of("none", &[("config", b"Include gone/*.conf gone\n")]).runs_commands);
+    }
+
+    #[test]
+    fn lists() {
+        assert_eq!(
+            read_list("\u{feff}web\r\n# all of these\n\n  me@db:2222  # old\n"),
+            ["web", "me@db:2222"]
+        );
     }
 }

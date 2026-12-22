@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::kex;
 use crate::plan::{self, DROP_IN, Decision};
 use crate::server::{self, Outcome, SERVICE, Stop, failed, systemctl};
 
@@ -114,6 +115,11 @@ pub fn fix(minutes: u32, dry_run: bool) -> Outcome<()> {
         return Ok(());
     }
     say!("\nKeep this window open. Have another way in, such as your host's console, in case.");
+    if !std::io::stdin().is_terminal() {
+        return Err(Stop::Blocked(
+            "this needs somebody at a terminal to approve it. Nothing was changed".into(),
+        ));
+    }
     if !approved() {
         say!("Nothing was changed.");
         return Ok(());
@@ -166,10 +172,6 @@ pub fn fix(minutes: u32, dry_run: bool) -> Outcome<()> {
 }
 
 fn approved() -> bool {
-    if !std::io::stdin().is_terminal() {
-        say!("This needs somebody at a terminal to approve it.");
-        return false;
-    }
     let mut out = std::io::stdout();
     let _ = write!(out, "Type yes to go ahead: ").and_then(|()| out.flush());
     let mut answer = String::new();
@@ -192,7 +194,7 @@ fn arm(state: &mut State) -> Outcome<()> {
             "[Unit]\nDescription=Undo an unconfirmed SSHLift change\n\
              RequiresMountsFor={HOME} /etc/ssh\n{order}\n\
              [Service]\nType=oneshot\nExecStart={HOME}/sshlift undo --by {by}\n\
-             Restart=on-failure\nRestartSec=20\nRestartPreventExitStatus=5\n{install}"
+             Restart=on-failure\nRestartSec=20\nRestartPreventExitStatus=1\n{install}"
         )
     };
     // Apart, because reloading sshd from a unit ordered before it would wait
@@ -476,6 +478,7 @@ pub fn status() -> Outcome<()> {
     server::need_root()?;
     let Some(state) = load()? else {
         say!("SSHLift has changed nothing on this server.");
+        offers_now();
         return Ok(());
     };
     match state.phase {
@@ -500,7 +503,25 @@ pub fn status() -> Outcome<()> {
             say!("The last change was undone.");
         }
     }
+    offers_now();
     Ok(())
+}
+
+/// What the running sshd says, whatever our notes say.
+fn offers_now() {
+    match server::settings().map(|dump| server::live(&dump)) {
+        Ok(Ok(mut offer)) => {
+            offer.retain(|name| kex::is_hybrid(name));
+            if offer.is_empty() {
+                say!("Right now it offers no post-quantum key exchange.");
+            } else {
+                say!("Right now it offers {}.", offer.join(", "));
+            }
+        }
+        _ => {
+            say!("What it offers right now could not be checked.");
+        }
+    }
 }
 
 fn prepare_home() -> Outcome<()> {

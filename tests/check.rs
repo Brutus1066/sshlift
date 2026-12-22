@@ -71,7 +71,7 @@ fn protected_and_not_protected() {
 
     let plain = server(greeting("curve25519-sha256,kex-strict-s-v00@openssh.com"));
     let output = run(&["check", &plain, "-v"]);
-    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(output.status.code(), Some(1));
     let out = text(&output);
     assert!(out.contains("NOT PROTECTED"), "{out}");
     assert!(!out.contains("kex-strict"), "{out}");
@@ -82,9 +82,9 @@ fn json_and_the_worst_result_wins() {
     let good = server(greeting("sntrup761x25519-sha512"));
     let web = server(b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec());
     let output = run(&["check", &good, &web, "--json", "--timeout", "5"]);
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["schema_version"], 2);
     assert_eq!(value["servers"][0]["status"], "protected");
     assert_eq!(value["servers"][1]["status"], "unknown");
 }
@@ -108,7 +108,7 @@ fn an_odd_name_in_the_settings_does_not_hide_the_others() {
     // The Match line keeps ssh out of it: it reads the real home folder.
     let config = format!("Host work/web {good}\nMatch exec \"true\"\n");
     let output = run_mine("odd", &config);
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["servers"][0]["name"], "work/web");
     assert_eq!(value["servers"][0]["status"], "unknown");
@@ -126,11 +126,47 @@ fn one_visit_for_two_names_of_a_server() {
 }
 
 #[test]
+fn servers_from_a_file() {
+    let good = server(greeting("mlkem768x25519-sha256"));
+    let plain = server(greeting("curve25519-sha256"));
+    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("servers.txt");
+    let text = format!("# mine\r\n{good}\r\n\r\nme@{plain} # old\r\nodd/name\r\n");
+    std::fs::write(&file, text).unwrap();
+    let output = run(&["check", "--from", file.to_str().unwrap(), "--json"]);
+    // Not protected is worse than not checked.
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let status = |index: usize| value["servers"][index]["status"].clone();
+    assert_eq!(status(0), "protected");
+    assert_eq!(status(1), "not_protected");
+    assert_eq!(status(2), "unknown");
+}
+
+#[test]
+fn more_servers_than_visits_at_a_time_stay_in_order() {
+    let names: Vec<String> = (0..40)
+        .map(|n| {
+            let kex = ["curve25519-sha256", "mlkem768x25519-sha256"][n % 2];
+            server(greeting(kex))
+        })
+        .collect();
+    let mut args = vec!["check", "--json"];
+    args.extend(names.iter().map(String::as_str));
+    let value: serde_json::Value = serde_json::from_slice(&run(&args).stdout).unwrap();
+    for (index, name) in names.iter().enumerate() {
+        let found = &value["servers"][index];
+        assert_eq!(found["name"], name.as_str());
+        assert_eq!(found["status"], ["not_protected", "protected"][index % 2]);
+    }
+}
+
+#[test]
 fn bad_input_is_refused() {
     for args in [
         &["check", "a;b"][..],
         &["check", "--", "-oProxyCommand=x"],
         &["check", "--mine"],
+        &["check", "--from", "no-such-file"],
         &["check"],
     ] {
         assert_eq!(run(args).status.code(), Some(2), "{args:?}");

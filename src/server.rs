@@ -83,6 +83,14 @@ pub fn property(unit: &str, name: &str) -> Outcome<String> {
     Ok(value.strip_prefix('=').unwrap_or("").to_string())
 }
 
+/// The same, for a property that may be there more than once.
+fn property_all(unit: &str, name: &str) -> Outcome<Vec<String>> {
+    let shown = systemctl(&["show", unit, "-p", name])?;
+    let start = format!("{name}=");
+    let values = shown.lines().filter_map(|line| line.strip_prefix(&start));
+    Ok(values.map(String::from).collect())
+}
+
 pub fn is_active(unit: &str) -> Outcome<bool> {
     Ok(property(unit, "ActiveState")? == "active")
 }
@@ -153,7 +161,10 @@ pub fn inspect() -> Outcome<Inspection> {
         })
     });
     if !is_known {
-        return blocked("only Debian, Ubuntu and systems based on them are supported");
+        return blocked(
+            "only Debian, Ubuntu and systems based on them are supported. On Fedora, RHEL and \
+             systems based on them, the key exchanges come from crypto-policies",
+        );
     }
     if fs::read_to_string("/proc/sys/crypto/fips_enabled").is_ok_and(|v| v.trim() == "1") {
         return blocked("this system is in FIPS mode, so its key exchanges are not ours to change");
@@ -186,6 +197,12 @@ pub fn inspect() -> Outcome<Inspection> {
         return blocked("sshd is started with extra options in SSHD_OPTS");
     }
 
+    let options = property_all(SERVICE, "EnvironmentFiles")?;
+    let mut files = options.iter().filter_map(|v| v.split_whitespace().next());
+    if let Some(file) = files.find(|file| *file != "/etc/default/ssh") {
+        return blocked(format!("sshd may get extra options from {file}"));
+    }
+
     let dump = settings()?;
     let before = plan::key_exchanges(&dump);
     let running =
@@ -211,6 +228,7 @@ pub fn inspect() -> Outcome<Inspection> {
         if fs::symlink_metadata(plan::DROP_IN).is_ok() {
             return blocked(format!("{} already exists", plan::DROP_IN));
         }
+        read_before_ours()?;
         // sshd itself has to agree with the exact list.
         let tried = run(
             SSHD,
@@ -225,6 +243,28 @@ pub fn inspect() -> Outcome<Inspection> {
         before,
         decision,
     })
+}
+
+/// sshd takes the first value it reads, and reads this folder by name.
+fn read_before_ours() -> Outcome<()> {
+    let ours = Path::new(plan::DROP_IN);
+    let folder = ours.parent().unwrap_or(Path::new("/"));
+    let error = |e| failed(&folder.display().to_string(), e);
+    for entry in fs::read_dir(folder).map_err(error)? {
+        let path = entry.map_err(error)?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !plan::fits("*.conf", &name) || path.as_path() >= ours {
+            continue;
+        }
+        let text = fs::read(&path).map_err(|e| failed(&path.display().to_string(), e))?;
+        if let Some(line) = plan::could_win(&String::from_utf8_lossy(&text)) {
+            return blocked(format!(
+                "line {line} of {} is read before the new file and may overrule it",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Everything sshd reads when it loads: its settings, whatever they include,

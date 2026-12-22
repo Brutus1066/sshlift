@@ -4,11 +4,11 @@ Someone who records your SSH traffic today could decrypt it years from now with 
 
 By LAZYFROG.
 
-![sshlift demo: three made-up servers, one protected and two not](https://iili.io/ozAMGTJ.png)
+![sshlift demo: four made-up servers, only one of them protected](https://raw.githubusercontent.com/Brutus1066/sshlift/main/docs/screenshot.png)
 
 ## Get it
 
-Ready-made files for Windows, Linux x86-64 and Linux ARM64 are on the [releases page](https://github.com/Brutus1066/sshlift/releases), with checksums. Unpack and run; there is nothing to install. The Linux ones run on any distribution.
+Ready-made files for Windows, macOS (Apple silicon and Intel) and Linux (x86-64 and ARM64) are on the [releases page](https://github.com/Brutus1066/sshlift/releases), with checksums. Unpack and run; there is nothing to install. The Linux ones run on any distribution.
 
 Or with [Rust](https://rustup.rs) 1.89 or newer:
 
@@ -22,12 +22,13 @@ On a server, put it where `sudo` finds it: `sudo install sshlift /usr/local/bin/
 
 ### Check
 
-Servers announce what they support in clear text to anyone who connects, so this needs no login and no key, and changes nothing. It works from Windows and Linux.
+Servers announce what they support in clear text to anyone who connects, so this needs no login and no key, and changes nothing. It works from Windows, macOS and Linux.
 
 ```sh
 sshlift check myserver.example.com
 sshlift check root@10.0.0.5 backup.lan:2222
 sshlift check --mine      # every server named in your SSH settings
+sshlift check --from servers.txt
 sshlift demo              # made-up results, contacts nothing
 ```
 
@@ -38,20 +39,34 @@ hardened.example    NOT PROTECTED  OpenSSH_9.6p1 Ubuntu-3ubuntu13
     off. To see what would turn it on, run there: sudo sshlift fix --dry-run
 ```
 
-- **PROTECTED**: the server offers `mlkem768x25519-sha256`, `sntrup761x25519-sha512` or another reviewed hybrid.
+- **PROTECTED**: the server offers `mlkem768x25519-sha256`, `sntrup761x25519-sha512` or another reviewed hybrid, and your `ssh` would use one.
+- **SERVER ONLY**: the server can do it, but your own `ssh` would pick an older method, so your traffic is not protected. This happens with the `ssh` of Ubuntu 22.04, for example. SSHLift shows the line that fixes it.
 - **NOT PROTECTED**: it offers none. SSHLift suggests where to look.
-- **NOT CHECKED**: no answer, or the server is behind a jump host. This is never counted as protected.
+- **NOT CHECKED**: no answer, a server that is turning visitors away, or the server is behind a jump host. This is never counted as protected.
 
-`you get` is the method your own `ssh` would end up using, worked out from your settings. It matters, because your side has to support it too.
+`you get` is the method your own `ssh` would end up using, worked out from your settings. Without an `ssh` command on your computer it is not shown, and the result is about the server alone.
+
+From the same visit, SSHLift also mentions two older weak spots: key exchanges that use SHA-1, and servers open to the Terrapin attack (CVE-2023-48795). They do not change the result or the exit code.
 
 | Option | |
 |---|---|
 | `--mine` | Also check the servers in your SSH settings |
+| `--from FILE` | Also check the servers in a file, one on each line. `#` starts a comment, `-` reads standard input |
 | `-v`, `--verbose` | List every key exchange each server offers |
 | `--timeout SECONDS` | How long to wait for each server (10) |
 | `--json` | Machine-readable output |
 
-Exit codes: `0` all protected, `1` failure, `2` wrong usage, `3` something could not be checked or is not a server `fix` can change, `4` something is not protected, `5` a person has to look at it.
+Exit codes, for every command:
+
+| Code | `check` | `fix`, `keep`, `undo` |
+|---|---|---|
+| `0` | Everything is protected | Done, or nothing to do |
+| `1` | At least one is NOT PROTECTED or SERVER ONLY | A person has to look at it |
+| `2` | Something could not be checked, or wrong usage | Not done, or not possible here |
+
+When a check finds both, `1` wins. These changed in 1.0.0.
+
+If your SSH settings contain `Match exec`, or files SSHLift cannot follow, it does not read them through `ssh`, because that would run those commands. It says so, and then needs real host names.
 
 ### Fix
 
@@ -79,13 +94,15 @@ How it works:
 - The change is one new file, `/etc/ssh/sshd_config.d/00-sshlift.conf`. It keeps the key exchanges your server already allowed and puts the post-quantum ones in front. No existing file is edited, and nothing about logins, users or keys changes.
 - The undo is armed before the change is made: a systemd timer for the deadline, and a service that runs at boot before SSH starts. Neither needs SSH, the network, or `sshlift fix` to still be running.
 - Only a new connection from another computer can confirm. The window you already had open proves nothing.
-- It refuses when anything is unusual, such as SSH settings that somebody edited but never loaded (in any file that sshd includes), custom `sshd` options, a setting that would overrule the new file, or files that others can write to.
+- It refuses when anything is unusual, such as SSH settings that somebody edited but never loaded (in any file that sshd includes), custom `sshd` options, a setting or an earlier file that would overrule the new one, or files that others can write to.
 
-`sudo sshlift status` shows where things stand, and `sudo sshlift undo` takes the change back at any time.
+`sudo sshlift status` shows where things stand and what the server offers right now, and `sudo sshlift undo` takes the change back at any time.
 
 **Have another way in**, such as your host's web console, before changing SSH on any server. The undo covers this change. It cannot help with a broken disk, a firewall, or someone else editing the same files.
 
 If you reach the server through a tunnel that ends on the server itself, such as Cloudflare Tunnel, your logins look local and cannot confirm. The change is then undone.
+
+The new file lists the methods your server allowed on that day. If you later upgrade to a new release of the operating system, run `sudo sshlift undo` first: newer versions protect by default unless a setting says otherwise, and a newer `sshd` may refuse to start with a method that it no longer knows.
 
 It does not upgrade OpenSSH. If yours is too old, upgrade the operating system. It also does not switch off the older methods, so older clients can still log in.
 
@@ -113,7 +130,7 @@ Check only servers you run or are allowed to check. Each visit appears in the se
 
 Real OpenSSH servers, each compared with what `ssh -vv` reported for the same server: Ubuntu 20.04 (8.2), 22.04 (8.9), 24.04 (9.6), Debian 12 (9.2) and Debian 13 (10.0).
 
-`fix` was tested on Ubuntu 22.04, 24.04, Debian 12 and 13 in virtual machines, by killing it at each step, hanging it, stopping SSH and cutting the power halfway, while waiting and after confirming, and with IPv6 switched off. The script is [tests/lab/fix_test.py](tests/lab/fix_test.py).
+`fix` was tested on Ubuntu 22.04, 24.04, Debian 12 and 13 in virtual machines, by killing it at each step, hanging it, stopping SSH and cutting the power halfway, while waiting and after confirming, with IPv6 switched off, and by undoing a change that version 0.3.0 had made. The script is [tests/lab/fix_test.py](tests/lab/fix_test.py).
 
 ## Licence
 
